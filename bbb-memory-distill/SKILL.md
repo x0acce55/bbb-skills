@@ -30,10 +30,17 @@ Read `references/routing.md` in this skill before classifying anything. Read
 
 ## Actor stamp
 
-Identify yourself at session start per `AGENTS.md` ("Who you are") and form the stamp:
+Identify yourself at session start per `AGENTS.md` ("Who you are"). Your **session
+name** is `<folder>-<4hex>`: `<folder>` is the basename of the folder you launched in
+(`bbb` at the vault root, `audacy` in `projects/audacy/`, `jit-access` in
+`projects/audacy/jit-access/`), and `<4hex>` is the first four characters of your own
+session id (`$CLAUDE_CODE_SESSION_ID`, `$ANTIGRAVITY_CONVERSATION_ID`), or four random
+hex characters chosen once at start if your agent has none. The session name is not
+the scope: a session launched in `jit-access/` has scope `audacy` and session
+`jit-access-<4hex>`. The stamp is:
 
 ```
-<machine>/<agent>/<scope>-<4hex>
+<machine>/<agent>/<session>
 ```
 
 Example: `audacy-macbookpro-2/claude-code/audacy-57a3`. Use it consistently:
@@ -41,11 +48,11 @@ Example: `audacy-macbookpro-2/claude-code/audacy-57a3`. Use it consistently:
 - **Distill log** (`projects/<domain>/memories/<machine-id>/distill-log.md`):
   - Distill: `- YYYY-MM-DD HH:MM · <stamp> · distill · <scope> · <topics> → [[note1]], [[note2]]`
   - Sweep: `- YYYY-MM-DD HH:MM · <stamp> · sweep · <scope> · <N> buffers checked, <M> over budget`
-  - Start / Done (non-home machine): `- YYYY-MM-DD HH:MM · <stamp> · start|done · <scope> · <brief note>`
+  - Start / Done (every distill, on every machine): `- YYYY-MM-DD HH:MM · <stamp> · start|done · <scope> · <brief note>`
 - **Dated append heading** in shared notes:
-  `## YYYY-MM-DD — <scope>-<4hex> (<agent> @ <machine>)`
+  `## YYYY-MM-DD — <session> (<agent> @ <machine>)`
 - **Daily note pointer:**
-  `- HH:MM [[note]] — <one line> (<scope>-<4hex>@<machine>)`
+  `- HH:MM [[note]] — <one line> (<session>@<machine>)`
 - **Handover header:** full stamp (`Author: <stamp>`).
 
 ## Step 1: take the lock (and check cross-machine state)
@@ -56,6 +63,11 @@ Distillation writes to shared files, so take the per-scope local lock first
 ```
 python <bbb-vault-setup>/scripts/memlock.py acquire --scope <domain>
 ```
+
+The lock tells sessions apart by session id, read from `$BBB_SESSION_ID`,
+`$CLAUDE_CODE_SESSION_ID` or `$ANTIGRAVITY_CONVERSATION_ID`. If your agent has none of
+these, pass `--session <session>` (your session name) to `acquire`, `heartbeat` and
+`release` alike; without an id, `heartbeat` and `release` refuse.
 
 If it refuses, another session on this machine is distilling. Stop and tell
 the user who holds it. Do not break the lock on the user's behalf — offer
@@ -69,19 +81,27 @@ Be honest about what this lock protects against and what it does not:
 - **Does NOT protect against:** two different machines distilling at once, because
   `~/.cache/` does not sync.
 
-For cross-machine coordination, check `machines/machines.md` for this scope's home
-machine. If this machine is **not** the scope's home machine, inspect
-`projects/<domain>/memories/*/distill-log.md` for another machine's `start` line
-without a matching `done` in the last 24 hours; if one exists, stop and tell the user.
-Otherwise append a `start` line to this machine's `distill-log.md` before writing, and
-a `done` line after Step 6.
+For cross-machine coordination, on **every** machine (home or not):
+
+1. Read every `projects/<domain>/memories/*/distill-log.md`. If another machine has a
+   `start` line without a matching `done` in the last 24 hours, stop and tell the user.
+2. Otherwise append a `start` line to this machine's `distill-log.md` before writing,
+   and a `done` line after Step 6.
+
+The check only works if every machine writes `start`, including the home machine:
+a home machine that skipped it would be invisible to the others. Prefer to distill from
+the scope's home machine (`machines/machines.md`), which makes two machines distilling
+the same scope rare; the `start`/`done` lines make it visible when it happens anyway.
+They are advisory and travel only as fast as the sync does.
 
 **Concurrent sessions (N3):** Distill one session at a time under the lock. Re-read
 each target shared note (project notes, today's daily note) immediately before editing
 and dedupe against its latest `## YYYY-MM-DD` section.
 
-For a long distillation, refresh with `heartbeat` (`python <bbb-vault-setup>/scripts/memlock.py heartbeat`)
-so the lock doesn't go stale mid-run.
+For a long distillation, refresh with `heartbeat` (`python <bbb-vault-setup>/scripts/memlock.py heartbeat`,
+plus `--session <session>` if you passed it to `acquire`) more often than the TTL
+(900 s), so the lock doesn't go stale mid-run. Where no PID is recorded (Antigravity,
+other shared hosts, Windows), the heartbeat is the only proof the session is alive.
 
 ## Step 2: read the buffer
 
@@ -158,7 +178,7 @@ Follow `bbb-vault-setup`'s conventions and the vault's `AGENTS.md`:
 
 - **Append before you create** (except G2/N2 when no existing note fits or the scope
   index is over budget). Use the stamped dated heading:
-  `## YYYY-MM-DD — <scope>-<4hex> (<agent> @ <machine>)`.
+  `## YYYY-MM-DD — <session> (<agent> @ <machine>)`.
 - **Re-read before editing (N3):** re-read shared notes (especially today's daily note
   and active project notes) immediately before writing, and dedupe against the latest
   `## YYYY-MM-DD` section.
@@ -169,7 +189,7 @@ Follow `bbb-vault-setup`'s conventions and the vault's `AGENTS.md`:
   Never renumber or append to legacy `ADR-0001`–`ADR-0064`.
 - **Cross-reference decisions:** declare `decisions: [<ID>]` on the affected note's
   frontmatter. Never hand-edit `affects:` on the ADR — `build_index.py` generates it.
-- **Daily pointers:** `- HH:MM [[note]] — <one line> (<scope>-<4hex>@<machine>)`.
+- **Daily pointers:** `- HH:MM [[note]] — <one line> (<session>@<machine>)`.
 - Set `up:` on anything new.
 - Regenerate indexes: `python <bbb-vault-setup>/scripts/build_index.py <vault>`.
 
@@ -186,24 +206,24 @@ A buffer that is never pruned grows until its index stops loading — Claude Cod
 loads the first 200 lines or 25 KB of `MEMORY.md` at session start, so entries past
 that threshold are silently invisible.
 
-Append one line to `projects/<domain>/memories/<machine-id>/distill-log.md` (and a
-matching `done` line if you wrote a `start` line in Step 1). **Never delete
+Append one line to `projects/<domain>/memories/<machine-id>/distill-log.md`, then the
+`done` line that closes the `start` line from Step 1. **Never delete
 `distill-log.md`.**
 
 ```
-- YYYY-MM-DD HH:MM · <machine>/<agent>/<scope>-<4hex> · distill · <scope> · <topics> → [[note1]], [[note2]]
+- YYYY-MM-DD HH:MM · <machine>/<agent>/<session> · distill · <scope> · <topics> → [[note1]], [[note2]]
 ```
 
 For a periodic sweep (checking buffer sizes/ages across the scope):
 
 ```
-- YYYY-MM-DD HH:MM · <machine>/<agent>/<scope>-<4hex> · sweep · <scope> · <N> buffers checked, <M> over budget
+- YYYY-MM-DD HH:MM · <machine>/<agent>/<session> · sweep · <scope> · <N> buffers checked, <M> over budget
 ```
 
 ## Step 7: release the lock and verify
 
 ```
-python <bbb-vault-setup>/scripts/memlock.py release
+python <bbb-vault-setup>/scripts/memlock.py release [--session <session>]
 ```
 
 Release even if distillation failed partway. An abandoned lock clears only after its
@@ -218,4 +238,4 @@ If the user asks for a handover — for another agent, another machine, or a lat
 session — write it **after** distillation, not instead of it (see the `bbb-handover`
 skill). Distillation puts settled knowledge in the vault; a handover is a disposable
 pointer to work in flight, written outside the vault, carrying your actor stamp
-`<machine>/<agent>/<scope>-<4hex>` and zero secrets.
+`<machine>/<agent>/<session>` and zero secrets.

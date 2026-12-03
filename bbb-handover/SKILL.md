@@ -63,7 +63,7 @@ on why it matters. Standalone: inline the essential content, condensed.
 Open with a compact header carrying your actor stamp (`AGENTS.md` "Who you are"):
 
 ```markdown
-- **Author:** `<machine>/<agent>/<scope>-<4hex>`
+- **Author:** `<machine>/<agent>/<session>` (session = `<launch-folder>-<4hex>`)
 - **Date:** `YYYY-MM-DD HH:MM`
 - **Scope:** `<domain>` (or `vault`)
 ```
@@ -91,7 +91,7 @@ If working in a scope with a memory buffer, append a one-line record to
 `projects/<domain>/memories/<machine-id>/distill-log.md`:
 
 ```
-- YYYY-MM-DD HH:MM · <machine>/<agent>/<scope>-<4hex> · handover · <scope> · <topic> → <handover filename>
+- YYYY-MM-DD HH:MM · <machine>/<agent>/<session> · handover · <scope> · <topic> → <handover filename>
 ```
 
 Never write the handover into the vault by default — it's ephemeral. If the user

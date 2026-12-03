@@ -47,7 +47,7 @@ Ask these in order and stop at the first yes.
      taught the agent must not shape another employer's sessions (ADR-0018, ADR-0019).
 
 5. **Is it tied to a date?** → Today's `daily/YYYY-MM-DD.md`: a short `## <topic>`
-   section, or a pointer `- HH:MM [[note]] — <one line> (<scope>-<4hex>@<machine>)`
+   section, or a pointer `- HH:MM [[note]] — <one line> (<session>@<machine>)`
    linking to the note that holds the detail.
 
 6. **Will it still be true in six months, across every scope?** → Propose a `context/`
