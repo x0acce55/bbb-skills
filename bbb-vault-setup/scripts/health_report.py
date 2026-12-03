@@ -258,7 +258,9 @@ def main():
 
     out.section(
         "decisions left proposed", proposed,
-        "A proposed ADR is a decision nobody made. It may be blocking something.",
+        "A proposed ADR is a decision nobody made. It may be blocking something. "
+        "Triage it in its own scope's session: accept, decline (ADR-VAULT-0006) "
+        "or keep with a review date in its body.",
     )
     out.section(
         "accepted ADRs governing nothing", orphan_adrs,

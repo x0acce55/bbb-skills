@@ -311,7 +311,8 @@ def sync_adr_refs(vault: Path, check_only: bool, ledger=None):
 
     Notes are authoritative (ADR-0016). Only the frontmatter is touched; the
     ADR's body -- the argument -- is never written. Every ledger is covered;
-    a root ADR's `affects:` may list notes in any scope.
+    a root ADR's `affects:` may list notes in any scope. A `status: declined`
+    ADR always gets `affects: []` (ADR-VAULT-0006).
 
     The replacement is block-aware: if Obsidian rewrote `affects:` into block
     style, the indented `- ...` continuation lines are consumed along with the
@@ -326,11 +327,17 @@ def sync_adr_refs(vault: Path, check_only: bool, ledger=None):
     changed, missing = [], []
     for adr_stem in ledger.stems():
         path = ledger.by_stem[adr_stem][0]
-        want = sorted(claimed.get(adr_stem, set()))
+        text = path.read_text(encoding="utf-8", errors="replace")
+        fm = parse_frontmatter(text)
+        # A declined ADR never took effect (ADR-VAULT-0006): nothing it governs,
+        # so its affects: stays empty even if a note still lists it (check_vault warns).
+        if str(fm.get("status") or "").strip() == "declined":
+            want = []
+        else:
+            want = sorted(claimed.get(adr_stem, set()))
         rendered = "[" + ", ".join(f'"[[{s}]]"' for s in want) + "]"
 
-        text = path.read_text(encoding="utf-8", errors="replace")
-        current = as_list(parse_frontmatter(text).get("affects"))
+        current = as_list(fm.get("affects"))
         current_stems = sorted({clean_ref(c) for c in current if c.strip()})
         if current_stems == want:
             continue

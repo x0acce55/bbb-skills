@@ -50,6 +50,10 @@ LEGACY_FREEZE = 64
 # Accepted ADR bodies are never rewritten, so they cannot be renumbered.
 KNOWN_LEGACY_DUPLICATES = {"ADR-0049"}
 LEDGER_DIR = "decisions"
+# Every status an ADR may carry (ADR-VAULT-0006). `declined` is set only on a
+# proposed ADR the user decided against; it keeps its number and body, and its
+# generated affects: stays empty. An accepted ADR is superseded, never declined.
+ADR_STATUSES = ("proposed", "accepted", "superseded", "declined")
 
 
 class AdrId:
@@ -237,6 +241,7 @@ def next_id(vault: Path, scope_folder: str) -> str:
     Counts every file in the vault that carries the scope's ID shape, not only
     the ones in its own ledger, so a misplaced ADR-AUDACY-0007 elsewhere still
     reserves 0007. Legacy IDs never count: the legacy series is frozen.
+    Status is never read: a declined or superseded ADR keeps its number reserved.
     """
     if scope_folder == ROOT_SCOPE.lower():
         scope = ROOT_SCOPE

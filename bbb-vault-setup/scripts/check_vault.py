@@ -24,6 +24,15 @@ collision. memories/ at any depth, dot-files and dot-folders are not notes.
 
 Exit code is 0 when clean, 1 when anything is reported.
 
+Warnings are advisory: printed (even with --quiet) but never counted, so they
+never change the exit code:
+
+  - ADR statuses (ADR-VAULT-0006): a status outside proposed | accepted |
+    superseded | declined; a declined ADR with no '## Declined' section or with
+    superseded_by (only a proposed ADR can be declined); an ADR whose
+    supersedes: names a declined one; a note whose decisions: names a declined
+    ADR (build_index keeps a declined ADR's affects: empty).
+
 Usage:
     python check_vault.py <vault-root>
     python check_vault.py <vault-root> --quiet   # only problems
@@ -41,8 +50,8 @@ from build_index import (  # noqa: E402
     START as INDEX_START, END as INDEX_END,
 )
 from adr_ids import (  # noqa: E402
-    Ledger, KNOWN_LEGACY_DUPLICATES, ROOT_SCOPE, ScopeNameError, clean_ref,
-    collision_report, invalid_ledgers, is_adr_stem, parse_adr, scope_name,
+    ADR_STATUSES, Ledger, KNOWN_LEGACY_DUPLICATES, ROOT_SCOPE, ScopeNameError,
+    clean_ref, collision_report, invalid_ledgers, is_adr_stem, parse_adr, scope_name,
 )
 import memlock  # noqa: E402
 
@@ -119,6 +128,47 @@ def cross_scope_citations(notes):
     return out
 
 
+DECLINED_HEADING = re.compile(r"^##[ \t]+Declined\b", re.MULTILINE)
+
+
+def adr_status_warnings(adrs, note_decisions, ledger):
+    """Warnings about ADR statuses (ADR-VAULT-0006). Never failures.
+
+    adrs            ADR stem -> (text, frontmatter)
+    note_decisions  note stem -> set of resolved ADR stems
+    """
+    out = []
+    declined = set()
+    for stem, (text, fm) in sorted(adrs.items()):
+        name = ledger.display(stem)
+        status = str(fm.get("status") or "").strip()
+        if status not in ADR_STATUSES:
+            out.append(f"{name}: status '{status or '(none)'}' is not one of "
+                       + " | ".join(ADR_STATUSES))
+            continue
+        if status != "declined":
+            continue
+        declined.add(stem)
+        if not DECLINED_HEADING.search(strip_code(text.replace("\r\n", "\n"))):
+            out.append(f"{name}: declined, but has no dated '## Declined' section "
+                       "saying why")
+        if str(fm.get("superseded_by") or "").strip():
+            out.append(f"{name}: declined, but has superseded_by -- only a proposed "
+                       "ADR can be declined; an accepted one is superseded")
+    for stem, (text, fm) in sorted(adrs.items()):
+        for ref in as_list(fm.get("supersedes")):
+            target, _why = ledger.resolve(ref)
+            if target in declined:
+                out.append(f"{ledger.display(stem)} supersedes {ledger.display(target)}, "
+                           "which was declined -- a declined ADR never took effect, so "
+                           "nothing supersedes it")
+    for note, stems in sorted(note_decisions.items()):
+        for stem in sorted(stems & declined):
+            out.append(f"{note} lists {ledger.display(stem)} in decisions:, but it was "
+                       "declined -- remove it (its generated affects: stays empty)")
+    return out, declined
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("vault", type=Path)
@@ -139,6 +189,7 @@ def main():
     stems = defaultdict(list)
     no_frontmatter, no_summary, no_up = [], [], []
     adr_affects = {}          # ADR stem -> set of referenced note stems
+    adrs = {}                 # ADR stem -> (text, frontmatter)
     note_decisions = {}       # note stem -> set of resolved ADR stems
     ambiguous = []            # (where, ref) -- bare IDs several ADRs carry
     dangling = []             # (note, ref) -- decisions: entries naming no ADR
@@ -158,6 +209,7 @@ def main():
                 no_up.append(rel)
 
         if path.stem in ledger:
+            adrs[path.stem] = (text, fm or {})
             adr_affects[path.stem] = {c for c in map(clean_ref, as_list(fm.get("affects"))) if c}
         elif not is_adr_stem(path.stem):
             resolved = set()
@@ -216,6 +268,7 @@ def main():
                 )
 
     problems = 0
+    warnings = 0
 
     def section(title, items, render):
         nonlocal problems
@@ -227,6 +280,20 @@ def main():
         print(f"\n  {len(items)} {title}")
         for item in items:
             print(f"        {render(item)}")
+
+    def warn(title, items, render=str):
+        """Like section(), but advisory: printed even with --quiet, never fails."""
+        nonlocal warnings
+        if not items:
+            if not args.quiet:
+                print(f"  ok    {title}")
+            return
+        warnings += len(items)
+        print(f"\n  warn  {len(items)} {title}")
+        for item in items:
+            print(f"        {render(item)}")
+
+    status_warnings, declined = adr_status_warnings(adrs, note_decisions, ledger)
 
     print(f"Checked {len(notes)} notes under {vault}\n")
 
@@ -252,11 +319,14 @@ def main():
                 asymmetric.append(f"{name} affects {target}, but {target} does not list {name}")
     for stem, decisions in sorted(note_decisions.items()):
         for adr in sorted(decisions):
+            if adr in declined:
+                continue      # a warning below, not an asymmetry: affects: stays empty
             if adr in adr_affects and stem not in adr_affects[adr]:
                 name = ledger.display(adr)
                 asymmetric.append(f"{stem} lists {name}, but {name} does not affect {stem}")
     asymmetric += [f"{rel} lists {ref}, which does not exist" for rel, ref in dangling]
     section("asymmetric decision references", asymmetric, str)
+    warn("ADR status warnings (ADR-VAULT-0006)", status_warnings)
 
     section(
         "ambiguous ADR citations (bare ID shared by several ADRs -- cite the full stem)",
@@ -334,6 +404,8 @@ def main():
     section("stale distillation locks", stale_locks, str)
 
     print()
+    if warnings:
+        print(f"{warnings} warning(s) (advisory; they do not fail the check).")
     if problems:
         print(f"{problems} issue(s) found.")
         return 1

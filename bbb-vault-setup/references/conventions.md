@@ -49,10 +49,18 @@ updated: 2026-08-25
 ADRs additionally carry:
 
 ```yaml
-status: proposed      # proposed | accepted | superseded
+status: proposed      # proposed | accepted | superseded | declined
 affects: ["[[projects/some-project/some-project]]"]
 superseded_by: ADR-0011   # only once superseded
 ```
+
+`declined` (ADR-VAULT-0006) is for a **proposed** ADR the user decided against: set
+`status: declined`, bump `updated`, and append a dated `## Declined` section saying why.
+The body stays as written and the number is never reused. An accepted ADR is superseded,
+never declined. Notes don't list a declined ADR in `decisions:`; `build_index.py` keeps
+its `affects:` empty and `check_vault.py` warns about any note that still lists it.
+`health_report.py` flags ADRs left `proposed` for more than 30 days
+(`--proposed-days`).
 
 Index notes additionally carry:
 

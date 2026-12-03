@@ -296,6 +296,14 @@ ADRs are append-only. To change a decision, write a new ADR and set `superseded_
 the old one. Do not rewrite an accepted ADR — the ledger's value is that it records what
 was believed at the time, including what turned out to be wrong.
 
+A **proposed** ADR the user decides against becomes `status: declined`
+(ADR-VAULT-0006): bump `updated`, append a dated `## Declined` section saying why, keep
+the body and the number. Only a proposed ADR can be declined. Notes don't list a
+declined ADR; its generated `affects:` stays empty and `check_vault.py` warns about any
+note that still lists it. Proposals older than 30 days (`health_report.py
+--proposed-days`) are triaged in their own scope's session: accept, decline, or keep
+with a review date in the body.
+
 Cross-reference in both directions, because an agent cannot see backlinks:
 
 - In each affected note: `decisions: [ADR-AUDACY-0004-full-stem]`. Prefer the full

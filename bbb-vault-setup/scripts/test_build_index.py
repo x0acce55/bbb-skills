@@ -212,6 +212,8 @@ def main():
     scenario_verify_seed()
     scenario_verify_scope_config()
     scenario_cross_scope()
+    print("\ndeclined ADRs (ADR-VAULT-0006, rec G)")
+    scenario_declined()
     print("\nsync conflict copies (one shared pattern list)")
     scenario_conflicts()
     print("\nscope folder names (rejected, never stripped)")
@@ -884,6 +886,71 @@ def scenario_adr_next():
               "written on mac-box (2026-08-25)" in line and "written on win-box (2026-08-26)" in line,
               line)
         check("collision: a longer stem is not a match", line.count("win-box") == 1, line)
+
+
+def scenario_declined():
+    """ADR-VAULT-0006: declined is a valid status; misuse warns, never fails (rec G)."""
+    title = "ADR status warnings (ADR-VAULT-0006)"
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "v"
+        make_vault(vault)
+        d = vault / "decisions"
+        pod = vault / "projects" / "audacy" / "podcast"
+
+        def status_adr(name, status, extra="", body="Body.\n"):
+            write(d / f"{name}.md", (
+                f"---\ntype: adr\nstatus: {status}\nsummary: {name}.\n"
+                f"up: \"[[decisions]]\"\nscope: foundational\n{extra}affects: []\n"
+                f"created: 2026-08-25\nupdated: 2026-08-25\n---\n\n# {name}\n\n{body}"))
+
+        status_adr("ADR-VAULT-0001-declined-ok", "declined", "",
+                   "Body.\n\n## Declined\n\n2026-12-03: overtaken by events.\n")
+        run("build_index.py", vault)
+        cv = run("check_vault.py", vault)
+        check("known-good: a declined ADR with a ## Declined section is clean",
+              cv.returncode == 0 and f"ok    {title}" in cv.stdout
+              and "Vault is clean." in cv.stdout, cv.stdout)
+        ledger = run("build_index.py", vault, "--check")
+        check("known-good: declined renders in the ledger without drift",
+              ledger.returncode == 0
+              and "| declined |" in (d / "decisions.md").read_text(), ledger.stdout)
+
+        # Known-bad shapes, each a warning.
+        status_adr("ADR-VAULT-0002-no-section", "declined", "",
+                   "Body.\n\n```\n## Declined\n```\n")      # a fenced heading does not count
+        status_adr("ADR-VAULT-0003-was-accepted", "declined",
+                   "superseded_by: ADR-VAULT-0005-later\n",
+                   "## Declined\n\n2026-12-03: no.\n")
+        status_adr("ADR-VAULT-0004-typo", "rejected")
+        status_adr("ADR-VAULT-0005-later", "accepted",
+                   "supersedes: ADR-VAULT-0001-declined-ok\n")
+        note(pod / "cites-declined.md", "podcast", "audacy",
+             "project: podcast\ndecisions: [ADR-VAULT-0001-declined-ok]\n")
+        out = run("build_index.py", vault)
+        fm = (d / "ADR-VAULT-0001-declined-ok.md").read_text()
+        check("build_index keeps a declined ADR's affects: empty even when a note lists it",
+              "affects: []" in fm and "cites-declined" not in fm, out.stdout + fm)
+        check("build_index --check is clean after that (no perpetual drift)",
+              run("build_index.py", vault, "--check").returncode == 0)
+        cv = run("check_vault.py", vault)
+        o = cv.stdout
+        check("warnings never fail check_vault", cv.returncode == 0, o)
+        check("five ADR status warnings counted",
+              f"warn  5 {title}" in o and "5 warning(s)" in o, o)
+        check("known-bad: declined without a ## Declined section (fenced does not count)",
+              "ADR-VAULT-0002: declined, but has no dated '## Declined' section" in o, o)
+        check("known-bad: declined with superseded_by (only proposed can be declined)",
+              "ADR-VAULT-0003: declined, but has superseded_by" in o, o)
+        check("known-bad: unknown status named with the valid list",
+              "ADR-VAULT-0004: status 'rejected' is not one of "
+              "proposed | accepted | superseded | declined" in o, o)
+        check("known-bad: supersedes: naming a declined ADR",
+              "ADR-VAULT-0005 supersedes ADR-VAULT-0001, which was declined" in o, o)
+        check("known-bad: a note listing a declined ADR is warned, not an asymmetry",
+              "cites-declined lists ADR-VAULT-0001 in decisions:, but it was declined" in o
+              and "ok    asymmetric decision references" in o, o)
+        q = run("check_vault.py", vault, "--quiet").stdout
+        check("warnings still print with --quiet", f"warn  5 {title}" in q, q)
 
 
 def scenario_cross_scope():
