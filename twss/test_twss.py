@@ -350,5 +350,24 @@ if os.name != "nt":
           (newest.stat().st_mode & 0o777) == 0o600
           and (bdir_root.stat().st_mode & 0o777) == 0o700)
 
+
+# (k) re-running backup on the same queue the same day must keep that backup,
+# even when a newer file exists and only one backup is kept (verifier repro).
+rdir = Path(tempfile.mkdtemp(prefix="twss-rebackup-"))
+renv = {"TWSS_BACKUP_DIR": str(rdir), "TWSS_BACKUP_MAX_COUNT": "1",
+        "TWSS_BACKUP_MAX_AGE_DAYS": "30"}
+root = fresh_root(QUEUE)
+run("backup", root, env_extra=renv)
+rroot = next(rdir.iterdir())
+first = next(rroot.glob("*.txt"))
+os.utime(first, (time.time() - 3600,) * 2)
+newer = rroot / "20261201-bbbbbbbbbbbb.txt"
+newer.write_text("another queue\n", encoding="utf-8")
+p_r = run("backup", root, env_extra=renv)
+ok_r = p_r.returncode == 0 and first.exists() and not newer.exists()
+if not ok_r:
+    print(f"      rc={p_r.returncode} first={first.exists()} newer={newer.exists()} {p_r.stderr.strip()}")
+check("(k) re-backup of today's queue with MAX_COUNT=1 and a newer file: exit 0, backup kept", ok_r)
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

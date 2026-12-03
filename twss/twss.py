@@ -263,12 +263,16 @@ def _write_private(dest, data):
         pass
 
 
-def prune(folder, pattern, keep, max_age_days=None):
+def prune(folder, pattern, keep, max_age_days=None, protect=None):
     """Delete the oldest files matching pattern beyond `keep`, and any older than
-    max_age_days. Returns the removed paths. Never raises."""
+    max_age_days. `protect` (the file just written) is never deleted and counts
+    as one of the kept. Returns the removed paths. Never raises."""
     removed = []
     try:
         files = sorted(folder.glob(pattern), key=lambda f: f.stat().st_mtime, reverse=True)
+        if protect is not None and protect in files:
+            files.remove(protect)
+            keep -= 1
         cutoff = time.time() - max_age_days * 86400 if max_age_days else None
         for i, f in enumerate(files):
             if i >= max(keep, 0) or (cutoff and f.stat().st_mtime < cutoff):
@@ -292,9 +296,11 @@ def backup_queue(qbytes=None):
         qhash = queue_hash(qbytes)
         dest_dir = _private_dir(backup_dir())
         dest = dest_dir / f"{time.strftime('%Y%m%d')}-{qhash[:12]}.txt"
-        if not dest.exists():
+        if dest.exists():
+            os.utime(dest, None)  # re-backed up now: newest, so pruning keeps it
+        else:
             _write_private(dest, qbytes)
-        prune(dest_dir, "*.txt", BACKUP_MAX_COUNT, BACKUP_MAX_AGE_DAYS)
+        prune(dest_dir, "*.txt", BACKUP_MAX_COUNT, BACKUP_MAX_AGE_DAYS, protect=dest)
         return dest if dest.exists() else None
     except Exception:
         return None
