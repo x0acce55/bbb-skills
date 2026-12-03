@@ -211,6 +211,7 @@ def main():
     scenario_verify_setup()
     scenario_verify_seed()
     scenario_verify_scope_config()
+    scenario_cross_scope()
     print("\nsync conflict copies (one shared pattern list)")
     scenario_conflicts()
     print("\nscope folder names (rejected, never stripped)")
@@ -773,6 +774,44 @@ def scenario_scope_names():
         check("known-bad: check_vault reports both invalid scope ledgers",
               cv.returncode == 1 and "2 invalid scope ledgers" in o
               and "projects/prove-2/decisions" in o and "projects/vault/decisions" in o, o)
+
+
+def scenario_cross_scope():
+    """check_vault reports a scope's note citing another scope's ADR (#7)."""
+    title = "cross-scope ADR citations"
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "v"
+        make_per_scope(vault)
+        jit = vault / "projects" / "audacy" / "jit"
+        note(jit / "own-scope.md", "audacy", "audacy",
+             "decisions: [ADR-AUDACY-0001-scoped, ADR-VAULT-0001-scoped-root, ADR-0003]\n",
+             "See [[ADR-AUDACY-0001-scoped]], [[ADR-VAULT-0001-scoped-root]], "
+             "`[[ADR-PROVE-0001]]` in code, and [[ADR-0003-crlf]].\n")
+        run("build_index.py", vault)
+        cv = run("check_vault.py", vault)
+        check("known-good: own scope, VAULT, legacy and code-span citations are allowed",
+              f"ok    {title}" in cv.stdout, cv.stdout)
+
+        note(jit / "leaky.md", "audacy", "audacy",
+             "decisions: [\"[[ADR-PROVE-0001-wrong-ledger]]\"]\n",
+             "Like [[ADR-PERSONAL-0002|personal's rule]] and [[ADR-PERSONAL-0002]].\n")
+        note(vault / "projects" / "personal" / "back.md", "personal", "personal", "",
+             "See [[projects/audacy/decisions/ADR-AUDACY-0001-scoped]].\n")
+        note(vault / "context" / "root-note.md", "BBB", "personal", "",
+             "Root notes are not a scope: [[ADR-AUDACY-0001-scoped]].\n")
+        run("build_index.py", vault)
+        cv = run("check_vault.py", vault)
+        o = cv.stdout
+        check("known-bad: decisions: naming another scope's ADR is reported",
+              "projects/audacy/jit/leaky.md decisions: cites ADR-PROVE-0001-wrong-ledger" in o, o)
+        check("known-bad: a body link (with alias) to another scope's ADR is reported once",
+              o.count("leaky.md body cites ADR-PERSONAL-0002") == 1, o)
+        check("known-bad: a path-qualified link to another scope's ADR is reported",
+              "projects/personal/back.md body cites ADR-AUDACY-0001-scoped" in o, o)
+        check("notes outside projects/ are not a scope and are not reported",
+              "root-note" not in o.split(title)[-1], o)
+        check("check_vault exits 1 on cross-scope citations", cv.returncode == 1, o)
+        check("three cross-scope citations counted", f"3 {title}" in o, o)
 
 
 if __name__ == "__main__":

@@ -15,9 +15,11 @@ Reports, in order of how much trouble each one causes:
  10. Index drift                             - folder contents not in the index
  11. Stale distillation lock                 - a crashed session still holding it
  12. Invalid scope ledgers                  - decisions/ under a folder that is not a-z
+ 13. Cross-scope ADR citations              - a scope's note citing another scope's ADR
 
 ADRs live in one ledger per scope (adr_ids.py) and are keyed by full filename
-stem. Gaps in a series are fine; a letter suffix (ADR-AUDACY-0012b) repairs a
+stem. A note under projects/<domain>/ may cite its own scope's ADRs, VAULT ADRs
+and the frozen legacy series; never another scope's (ADR-0064). Gaps in a series are fine; a letter suffix (ADR-AUDACY-0012b) repairs a
 collision. memories/ at any depth, dot-files and dot-folders are not notes.
 
 Exit code is 0 when clean, 1 when anything is reported.
@@ -36,9 +38,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from build_index import (  # noqa: E402
     parse_frontmatter, SKIP_NAMES, CONFLICT_PATTERNS, is_conflict, is_exempt,
+    START as INDEX_START, END as INDEX_END,
 )
 from adr_ids import (  # noqa: E402
-    Ledger, KNOWN_LEGACY_DUPLICATES, clean_ref, invalid_ledgers, is_adr_stem,
+    Ledger, KNOWN_LEGACY_DUPLICATES, ROOT_SCOPE, ScopeNameError, clean_ref,
+    invalid_ledgers, is_adr_stem, parse_adr, scope_name,
 )
 import memlock  # noqa: E402
 
@@ -77,6 +81,39 @@ def as_list(value):
     if not value:
         return []
     return [value] if isinstance(value, str) else list(value)
+
+
+def cross_scope_citations(notes):
+    """['<rel> <where> cites <ref>, an ADR of scope <OTHER>'] for notes under
+    projects/<domain>/ that cite another scope's ADR, in decisions: or a body link.
+    Notes in a folder that cannot name a scope are skipped (reported as item 12)."""
+    out = []
+    generated = re.compile(re.escape(INDEX_START) + ".*?" + re.escape(INDEX_END), re.DOTALL)
+    frontmatter = re.compile(r"\A---\r?\n.*?\r?\n---[ \t]*(\r?\n|\Z)", re.DOTALL)
+    for path, rel, text, fm in notes:
+        if len(rel.parts) < 3 or rel.parts[0] != "projects":
+            continue
+        try:
+            own = scope_name(rel.parts[1])
+        except ScopeNameError:
+            continue
+        refs = [("decisions:", clean_ref(d)) for d in as_list((fm or {}).get("decisions"))]
+        # The body only: frontmatter is read as decisions:, and a generated index
+        # block lists whatever sits in the ledger (misplaced ADRs are item 9).
+        body = generated.sub("", frontmatter.sub("", text, count=1))
+        refs += [("body", t.strip().split("/")[-1]) for t in LINK.findall(strip_code(body))]
+        seen = set()
+        for where, ref in refs:
+            aid = parse_adr(ref)
+            if aid is None or aid.legacy or aid.scope in (own, ROOT_SCOPE):
+                continue
+            if (where, ref) in seen:
+                continue
+            seen.add((where, ref))
+            out.append(f"{rel} {where} cites {ref}, an ADR of scope {aid.scope} "
+                       f"(scope {own} notes cite only ADR-{own}-*, ADR-{ROOT_SCOPE}-* "
+                       "and legacy IDs)")
+    return out
 
 
 def main():
@@ -250,6 +287,8 @@ def main():
     section("misplaced ADRs (ID shape does not match its ledger)", ledger.misplaced(), str)
     section("invalid scope ledgers (skipped: domain folder cannot name a scope)",
             invalid_ledgers(vault), str)
+    section("cross-scope ADR citations (scopes never cite each other's ADRs)",
+            cross_scope_citations(notes), str)
 
     # Index drift, delegated to the generator
     print()
