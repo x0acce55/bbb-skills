@@ -25,6 +25,10 @@ Plain python, no pytest:
     python test_build_index.py
 """
 
+import json
+import os
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -44,10 +48,24 @@ def check(name, cond, detail=""):
             print(f"        {detail}")
 
 
-def run(script, *args):
+ISOLATION = tempfile.mkdtemp(prefix="bbb-test-")
+
+
+def test_env(**extra):
+    """The real distillation lock, seed file and session env never leak into a test."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("BBB_") and k not in (
+               "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID")}
+    env["BBB_DISTILL_LOCK"] = str(Path(ISOLATION) / "distill.lock")
+    env["BBB_SEED_FILE"] = str(Path(ISOLATION) / "no-seed")
+    env.update({k: str(v) for k, v in extra.items()})
+    return env
+
+
+def run(script, *args, env=None, cwd=None):
     return subprocess.run(
         [sys.executable, str(SCRIPTS / script), *map(str, args)],
-        capture_output=True, text=True,
+        capture_output=True, text=True, env=env or test_env(), cwd=cwd,
     )
 
 
@@ -138,7 +156,7 @@ def main():
 
         proj = (vault / "projects" / "audacy" / "podcast" / "podcast.md").read_text(encoding="utf-8")
         check("project index lists the note with its ADR",
-              "| [[ingest-benchmarks]] |" in proj and "[[ADR-0001]]" in proj, proj)
+              "| [[ingest-benchmarks]] |" in proj and "[[ADR-0001-test-decision]]" in proj, proj)
 
         # 2 + 3. Block-style decisions was read; block-style affects rebuilt cleanly.
         adr = (vault / "decisions" / "ADR-0001-test-decision.md").read_text(encoding="utf-8")
@@ -183,12 +201,276 @@ def main():
         rd = run("build_index.py", vault, "--project", "personal")
         check("--project bare domain works", rd.returncode == 0, rd.stdout + rd.stderr)
 
+    print("\nper-scope ledgers, known-bad vault")
+    scenario_per_scope()
+    print("\nmemlock (local distillation lock)")
+    scenario_memlock()
+    print("\nverify_setup (seed file, hostname registry, per-scope memory)")
+    scenario_verify_setup()
+    shutil.rmtree(ISOLATION, ignore_errors=True)
+
     print()
     if FAILURES:
         print(f"{len(FAILURES)} test(s) FAILED: {', '.join(FAILURES)}")
         return 1
     print("All integration tests passed.")
     return 0
+
+
+HOST = socket.gethostname().split(".")[0]
+
+
+def adr(path: Path, title: str, up: str, newline="\n"):
+    text = (f"---\ntype: adr\nstatus: accepted\nsummary: {title}.\nup: \"[[{up}]]\"\n"
+            f"affects: []\ncreated: 2026-08-25\nupdated: 2026-08-25\n---\n\n# {title}\n\n"
+            "Body.\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline=newline) as fh:
+        fh.write(text)
+
+
+def note(path: Path, up: str, domain: str, extra="", body="body\n"):
+    write(path, (f"---\ntype: note\nsummary: Test note {path.stem}.\nup: \"[[{up}]]\"\n"
+                 f"domain: {domain}\n{extra}created: 2026-08-25\nupdated: 2026-08-25\n---\n\n"
+                 + body))
+
+
+def make_per_scope(vault: Path):
+    """The base vault plus every shape the per-scope tooling must get right."""
+    make_vault(vault)
+    d = vault / "decisions"
+    adr(d / "ADR-0002-first.md", "ADR-0002 first", "decisions")
+    adr(d / "ADR-0002-second.md", "ADR-0002 second", "decisions")      # duplicate ID
+    adr(d / "ADR-0003-crlf.md", "ADR-0003 CRLF", "decisions", newline="\r\n")
+    adr(d / "ADR-0099-too-late.md", "Legacy past the freeze", "decisions")  # misplaced
+    adr(d / "ADR-VAULT-0001-scoped-root.md", "Vault-scope ADR", "decisions")
+    ad = vault / "projects" / "audacy" / "decisions"
+    write(ad / "audacy-decisions.md", (
+        "---\ntype: index\nsummary: Audacy decision ledger.\nup: \"[[audacy]]\"\n"
+        "domain: audacy\ncreated: 2026-08-25\nupdated: 2026-08-25\n---\n\n# Audacy decisions\n\n"
+        "<!-- INDEX:START -->\n<!-- INDEX:END -->\n"))
+    adr(ad / "ADR-AUDACY-0001-scoped.md", "Audacy scoped", "audacy-decisions")
+    adr(ad / "ADR-AUDACY-0003b-suffixed.md", "Gap and suffix are fine", "audacy-decisions")
+    adr(ad / "ADR-PROVE-0001-wrong-ledger.md", "Wrong ledger", "audacy-decisions")  # misplaced
+    pod = vault / "projects" / "audacy" / "podcast"
+    note(pod / "stem-citer.md", "podcast", "audacy",
+         "project: podcast\ndecisions: [ADR-0002-first, ADR-AUDACY-0001, ADR-0003]\n")
+    note(vault / "projects" / "personal" / "bare-citer.md", "personal", "personal",
+         "decisions: [ADR-0002]\n", "See [[ADR-0098]] and [[ADR-0002]].\n")
+    write(vault / "machines" / "machines.md", (
+        "---\ntype: index\nsummary: Machine registry and cross-machine actions.\n"
+        "up: \"[[BBB]]\"\ncreated: 2026-08-25\nupdated: 2026-08-25\n---\n\n# Machines\n\n"
+        f"## test-box\n\n- Hostname: {HOST}\n\n## other-box\n\n- Hostname: (to be filled)\n\n"
+        "<!-- INDEX:START -->\n<!-- INDEX:END -->\n"))
+    note(vault / "machines" / "cross-machine-actions.md", "machines", "personal")
+    # Neither of these is a note: no frontmatter must not be flagged.
+    write(vault / "projects" / "audacy" / "memories" / "test-box" / "MEMORY.md", "- buffer\n")
+    write(vault / "projects" / "audacy" / ".jit-draft.md", "scratch\n")
+
+
+def scenario_per_scope():
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "v"
+        make_per_scope(vault)
+
+        r = run("build_index.py", vault)
+        out = r.stdout + r.stderr
+        check("build_index exits 0 on a vault with warnings only", r.returncode == 0, out)
+        check("ambiguous bare ID is a build_index warn line",
+              " warn " in r.stdout and "ambiguous" in r.stdout, out)
+        a1 = (vault / "decisions" / "ADR-0002-first.md").read_text(encoding="utf-8")
+        a2 = (vault / "decisions" / "ADR-0002-second.md").read_text(encoding="utf-8")
+        check("full-stem citation claims affects:", "[[stem-citer]]" in a1, a1)
+        check("ambiguous bare ID claims nothing",
+              "bare-citer" not in a1 and "bare-citer" not in a2, a1 + a2)
+        sc = (vault / "projects" / "audacy" / "decisions" / "ADR-AUDACY-0001-scoped.md") \
+            .read_text(encoding="utf-8")
+        check("scoped bare ID resolves across ledgers", "[[stem-citer]]" in sc, sc)
+        raw = (vault / "decisions" / "ADR-0003-crlf.md").read_bytes()
+        check("CRLF ADR keeps CRLF after affects: rewrite",
+              b"stem-citer" in raw and raw.count(b"\n") == raw.count(b"\r\n"), raw[:300])
+        pod = (vault / "projects" / "audacy" / "podcast" / "podcast.md").read_text(encoding="utf-8")
+        check("generated ADR links use the full stem", "[[ADR-0002-first]]" in pod, pod)
+        check("unique IDs render resolved, shared ones are not guessed",
+              "[[ADR-AUDACY-0001-scoped]]" in pod, pod)
+        dom = (vault / "projects" / "audacy" / "audacy.md").read_text(encoding="utf-8")
+        check("domain index links its ledger", "[[audacy-decisions]]" in dom, dom)
+        check("decisions/ and memories/ are not projects",
+              "[[decisions]]" not in dom and "memories" not in dom, dom)
+        led = (vault / "projects" / "audacy" / "decisions" / "audacy-decisions.md") \
+            .read_text(encoding="utf-8")
+        check("scope ledger index lists its ADRs",
+              "ADR-AUDACY-0001-scoped" in led and "ADR-AUDACY-0003b-suffixed" in led, led)
+        home = (vault / "BBB.md").read_text(encoding="utf-8")
+        check("home lists machines", "[[machines]]" in home, home)
+        mach = (vault / "machines" / "machines.md").read_text(encoding="utf-8")
+        check("machines index lists its notes", "[[cross-machine-actions]]" in mach, mach)
+        rc = run("build_index.py", vault, "--check")
+        check("second build is clean (--check)", rc.returncode == 0, rc.stdout)
+
+        cv = run("check_vault.py", vault)
+        o = cv.stdout
+        check("check_vault fails the known-bad vault", cv.returncode == 1, o)
+        check("duplicate ADR ID is reported",
+              "duplicate ADR IDs" in o and "ADR-0002 is carried by 2 files" in o, o)
+        check("ambiguous citation is reported (frontmatter and body)",
+              "ambiguous ADR citations" in o and o.count("bare-citer") >= 2, o)
+        check("legacy ID past the freeze is misplaced", "ADR-0099-too-late.md: legacy" in o, o)
+        check("scoped ID in the wrong ledger is misplaced",
+              "ADR-PROVE-0001-wrong-ledger.md: ADR-PROVE-* belongs in" in o, o)
+        check("missing ADR link is broken", "-> [[ADR-0098]]" in o, o)
+        check("gaps and letter suffixes are not reported",
+              "ADR-AUDACY-0003b" not in o.split("misplaced ADRs")[-1].split("\n\n")[0], o)
+        check("memories/ and dot-file drafts are not notes",
+              "MEMORY.md" not in o and ".jit-draft" not in o, o)
+        check("scoped root ADR is accepted", "ADR-VAULT-0001" not in o, o)
+
+        # Repair everything, rebuild, and the vault must come out clean.
+        for p in ("decisions/ADR-0002-second.md", "decisions/ADR-0099-too-late.md",
+                  "projects/audacy/decisions/ADR-PROVE-0001-wrong-ledger.md"):
+            (vault / p).unlink()
+        bc = vault / "projects" / "personal" / "bare-citer.md"
+        bc.write_text(bc.read_text(encoding="utf-8").replace("[[ADR-0098]] and ", ""),
+                      encoding="utf-8")
+        run("build_index.py", vault)
+        a1 = (vault / "decisions" / "ADR-0002-first.md").read_text(encoding="utf-8")
+        check("bare ID claims affects: once it is unique", "[[bare-citer]]" in a1, a1)
+        cv = run("check_vault.py", vault)
+        check("repaired vault is clean", cv.returncode == 0, cv.stdout)
+
+        # Known legacy duplicate is tolerated by name, nothing else is.
+        adr(vault / "decisions" / "ADR-0049-one.md", "one", "decisions")
+        adr(vault / "decisions" / "ADR-0049-two.md", "two", "decisions")
+        run("build_index.py", vault)
+        cv = run("check_vault.py", vault)
+        check("known legacy duplicate ADR-0049 is ok, not an issue",
+              cv.returncode == 0 and "known legacy duplicate" in cv.stdout, cv.stdout)
+
+        # Locks: a dead holder, and the retired synced lock file.
+        lock = Path(ISOLATION) / "distill.lock"
+        lock.write_text(json.dumps({"session": "ghost", "scope": "audacy", "pid": 999999,
+                                    "acquired": "2026-01-01T00:00:00+00:00",
+                                    "heartbeat": "2026-01-01T00:00:00+00:00"}))
+        cv = run("check_vault.py", vault)
+        check("stale local lock is reported",
+              cv.returncode == 1 and "stale distillation locks" in cv.stdout
+              and "999999 is not running" in cv.stdout, cv.stdout)
+        lock.unlink()
+        write(vault / "memories" / ".lock.json", "{}")
+        cv = run("check_vault.py", vault)
+        check("retired memories/.lock.json is reported",
+              cv.returncode == 1 and "retired synced lock" in cv.stdout, cv.stdout)
+
+
+def scenario_memlock():
+    lock = Path(ISOLATION) / "distill.lock"
+    lock.unlink(missing_ok=True)
+    live = os.getpid()
+    a = run("memlock.py", "acquire", "--scope", "audacy", "--session", "A", "--pid", live)
+    check("acquire on a free lock", a.returncode == 0 and lock.exists(), a.stdout + a.stderr)
+    b = run("memlock.py", "acquire", "--scope", "audacy", "--session", "B", "--pid", live)
+    check("second session is refused with exit 3", b.returncode == 3, b.stdout + b.stderr)
+    a2 = run("memlock.py", "acquire", "--scope", "prove", "--session", "A", "--pid", live)
+    check("same session re-acquires (refresh)",
+          a2.returncode == 0 and json.loads(lock.read_text())["scope"] == "prove", a2.stdout)
+    nr = run("memlock.py", "release", "--session", "B")
+    check("non-owner release is refused", nr.returncode == 3 and lock.exists(), nr.stdout)
+    st = run("memlock.py", "status")
+    check("status names the holder", st.returncode == 0 and "session A" in st.stdout, st.stdout)
+    hb = run("memlock.py", "heartbeat", "--session", "A")
+    check("owner heartbeat", hb.returncode == 0, hb.stdout + hb.stderr)
+    rl = run("memlock.py", "release", "--session", "A")
+    check("owner release", rl.returncode == 0 and not lock.exists(), rl.stdout)
+    na = run("memlock.py", "acquire", "--session", "A")
+    check("acquire without --scope is rejected", na.returncode != 0 and not lock.exists(),
+          na.stdout + na.stderr)
+    lock.write_text(json.dumps({"session": "ghost", "scope": "audacy", "pid": 999999,
+                                "acquired": "2026-01-01T00:00:00+00:00"}))
+    rc = run("memlock.py", "acquire", "--scope", "audacy", "--session", "C", "--pid", live)
+    check("dead holder is reclaimed",
+          rc.returncode == 0 and json.loads(lock.read_text())["session"] == "C", rc.stdout)
+    lock.write_text(json.dumps({"session": "quiet", "scope": "audacy",
+                                "acquired": "2026-01-01T00:00:00+00:00", "ttl_seconds": 900}))
+    rc = run("memlock.py", "acquire", "--scope", "audacy", "--session", "D", "--pid", live)
+    check("pid-less holder past its ttl is reclaimed", rc.returncode == 0, rc.stdout)
+    lock.write_text("not json")
+    rc = run("memlock.py", "acquire", "--scope", "audacy", "--session", "E", "--pid", live)
+    check("corrupt lock is held, not steamrolled", rc.returncode == 3, rc.stdout + rc.stderr)
+    bk = run("memlock.py", "break", "--force")
+    check("break --force clears it", bk.returncode == 0 and not lock.exists(), bk.stdout)
+    legacy = run("memlock.py", "/some/vault", "acquire", "--scope", "audacy",
+                 "--session", "F", "--pid", live, "--machine", "x")
+    check("legacy leading vault arg and --machine are tolerated", legacy.returncode == 0,
+          legacy.stdout + legacy.stderr)
+    run("memlock.py", "release", "--force")
+
+
+def scenario_verify_setup():
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "v"
+        make_per_scope(vault)
+        write(vault / "AGENTS.md", "# agents\n")
+        write(vault / "CLAUDE.md", "@AGENTS.md\n")
+        seed = Path(tmp) / "env"
+        seed.write_text(f"BBB_VAULT_ROOT={vault}\nexport BBB_MACHINE_ID=\"test-box\"\n"
+                        "BBB_VAULT_ID=test\n")
+        env = test_env(BBB_SEED_FILE=seed)
+        elsewhere = Path(tmp) / "elsewhere"
+        elsewhere.mkdir()
+
+        r = run("verify_setup.py", "--json", env=env, cwd=elsewhere)
+        try:
+            res = json.loads(r.stdout)
+        except json.JSONDecodeError:
+            res = {}
+        check("seed file finds the vault and machine with no env and no cwd",
+              res.get("vault_found") and res.get("machine_id") == "test-box"
+              and "seed" in (res.get("machine_source") or ""), r.stdout + r.stderr)
+
+        r = run("verify_setup.py", vault, env=env)
+        o = r.stdout
+        check("hostname matching machines.md is ok", "hostname matches machines.md" in o, o)
+        check("no per-scope memory is a warning",
+              "audacy: no per-scope autoMemoryDirectory" in o, o)
+        check("root auto-memory still on is a warning", "root auto-memory is still on" in o, o)
+        check("non-git vault: settings assumed local, not BAD",
+              "not a git repo" in o and "NOT excluded" not in o, o)
+
+        mach = vault / "machines" / "machines.md"
+        mach.write_text(mach.read_text().replace(f"Hostname: {HOST}", "Hostname: some-other-mac"))
+        r = run("verify_setup.py", vault, env=env)
+        check("hostname mismatch is a warning", "hostname does not match machines.md" in r.stdout,
+              r.stdout)
+        mach.write_text(mach.read_text().replace("Hostname: some-other-mac", "Hostname: <tbd>"))
+        r = run("verify_setup.py", vault, env=env)
+        check("placeholder hostname is a warning", "is a placeholder" in r.stdout, r.stdout)
+
+        r = run("verify_setup.py", vault, env=test_env(BBB_SEED_FILE=seed,
+                                                       BBB_MACHINE_ID="other-box"))
+        check("disagreeing machine ID sources are a warning",
+              "machine ID sources disagree" in r.stdout, r.stdout)
+
+        want = vault / "projects" / "audacy" / "memories" / "test-box"
+        write(vault / ".claude" / "settings.local.json",
+              json.dumps({"autoMemoryEnabled": False}))
+        write(vault / "projects" / "audacy" / ".claude" / "settings.local.json",
+              json.dumps({"autoMemoryDirectory": str(want)}))
+        write(vault / "projects" / "personal" / ".claude" / "settings.local.json",
+              json.dumps({"autoMemoryDirectory": str(want)}))
+        write(vault / "projects" / "personal" / ".claude" / "settings.json",
+              json.dumps({"autoMemoryDirectory": str(want)}))
+        r = run("verify_setup.py", vault, env=env)
+        o = r.stdout
+        check("root auto-memory off is ok", "root auto-memory is off" in o, o)
+        check("correct per-scope buffer is ok", "audacy: memory at projects/audacy/memories" in o, o)
+        check("per-scope buffer pointing at another scope is a warning",
+              "personal: autoMemoryDirectory points elsewhere" in o, o)
+        check("machine path in synced settings.json is a warning",
+              "personal: autoMemoryDirectory in synced settings.json" in o, o)
+        write(vault / ".gitignore", "*.tmp\n")
+        r = run("verify_setup.py", vault, env=env)
+        check("git vault without the settings exclusion is BAD",
+              "NOT excluded from sync" in r.stdout and r.returncode != 0, r.stdout)
 
 
 if __name__ == "__main__":

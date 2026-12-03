@@ -149,6 +149,63 @@ check(
     "active",
 )
 
+# --- ADR identifiers (adr_ids) ------------------------------------------------
+
+import tempfile  # noqa: E402
+
+from adr_ids import Ledger, clean_ref, parse_adr, scope_name  # noqa: E402
+
+
+def pid(s):
+    a = parse_adr(s)
+    return None if a is None else (a.scope, a.num, a.suffix, a.id)
+
+
+check("legacy stem", pid("ADR-0049-authorized-routines"), (None, 49, "", "ADR-0049"))
+check("legacy bare ID", pid("ADR-0012"), (None, 12, "", "ADR-0012"))
+check("legacy letter suffix", pid("ADR-0012b-x"), (None, 12, "b", "ADR-0012b"))
+check("scoped stem", pid("ADR-AUDACY-0003-x"), ("AUDACY", 3, "", "ADR-AUDACY-0003"))
+check("scoped suffix", pid("ADR-PROVE-0001c"), ("PROVE", 1, "c", "ADR-PROVE-0001c"))
+check("vault scope", pid("ADR-VAULT-0002-y"), ("VAULT", 2, "", "ADR-VAULT-0002"))
+check("not an ADR: index note", pid("decisions"), None)
+check("not an ADR: three digits", pid("ADR-012-x"), None)
+check("not an ADR: lowercase scope", pid("ADR-audacy-0001"), None)
+check("not an ADR: digits run on", pid("ADR-00123"), None)
+check("clean_ref strips quotes, brackets, alias, heading, path",
+      clean_ref('"[[decisions/ADR-0001-x#Context|alias]]"'), "ADR-0001-x")
+check("scope_name upper-cases and drops non-letters", scope_name("prove-2"), "PROVE")
+
+with tempfile.TemporaryDirectory() as tmp:
+    v = Path(tmp)
+    for rel in ("decisions/ADR-0049-a.md", "decisions/ADR-0049-b.md",
+                "decisions/ADR-0001-only.md", "decisions/.ADR-0005-hidden.md",
+                "projects/audacy/decisions/ADR-AUDACY-0001-x.md",
+                "projects/audacy/decisions/ADR-0007-legacy-in-scope.md",
+                "projects/audacy/decisions/ADR-PROVE-0002-stray.md",
+                "decisions/ADR-0070-past-freeze.md"):
+        (v / rel).parent.mkdir(parents=True, exist_ok=True)
+        (v / rel).write_text("---\ntype: adr\n---\n", encoding="utf-8")
+    led = Ledger(v)
+    check("resolve unique bare ID", led.resolve("ADR-0001"), ("ADR-0001-only", None))
+    check("resolve full stem", led.resolve("[[ADR-0049-b]]"), ("ADR-0049-b", None))
+    check("resolve shared bare ID is ambiguous", led.resolve("ADR-0049"), (None, "ambiguous"))
+    check("resolve unknown ID is missing", led.resolve("ADR-0099"), (None, "missing"))
+    check("resolve ID plus wrong slug is missing", led.resolve("ADR-0001-typo"),
+          (None, "missing"))
+    check("resolve non-ADR", led.resolve("podcast"), (None, "not-adr"))
+    check("resolve scoped ID across ledgers", led.resolve("ADR-AUDACY-0001"),
+          ("ADR-AUDACY-0001-x", None))
+    check("dot-files are not ADRs", "ADR-0005-hidden" in led, False)
+    check("duplicates", led.duplicates(), {"ADR-0049": ["ADR-0049-a", "ADR-0049-b"]})
+    check("display: unique ID is short, shared ID is the stem",
+          (led.display("ADR-0001-only"), led.display("ADR-0049-a")), ("ADR-0001", "ADR-0049-a"))
+    mis = led.misplaced()
+    check("misplaced: legacy ID in scope ledger, legacy past freeze, wrong scope",
+          (len(mis), any("ADR-0007" in m and "legacy-format" in m for m in mis),
+           any("ADR-0070" in m and "frozen" in m for m in mis),
+           any("ADR-PROVE-0002" in m and "projects/prove/decisions/" in m for m in mis)),
+          (3, True, True, True))
+
 print()
 if FAILURES:
     print(f"{len(FAILURES)} test(s) FAILED: {', '.join(FAILURES)}")
