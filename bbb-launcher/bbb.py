@@ -94,7 +94,7 @@ def fwd(p) -> str:
     return str(p).replace("\\", "/")
 
 
-DRIVE_PATH = re.compile(r"^([A-Za-z]):/*(.*)$")
+DRIVE_PATH = re.compile(r"^([A-Za-z]):/+(.*)$")  # C:x (drive-relative) does not match
 
 
 def claude_abs_rule_prefix(vault) -> str:
@@ -110,7 +110,9 @@ def claude_abs_rule_prefix(vault) -> str:
       C:/Users/j/BBB      -> //c/Users/j/BBB
       /c/Users/j/BBB      -> //c/Users/j/BBB   (Git Bash / MSYS form)
 
-    A UNC or relative path cannot be expressed reliably, so it is refused.
+    A UNC, relative or drive-relative (C:x) path cannot be expressed
+    reliably, so it is refused; so is the filesystem root /, whose prefix
+    would be empty and turn every absolute rule into a project-relative one.
     """
     s = fwd(vault)
     m = DRIVE_PATH.match(s)
@@ -120,8 +122,11 @@ def claude_abs_rule_prefix(vault) -> str:
         raise ValueError(f"cannot form a Claude Code absolute rule for UNC path {s!r}; "
                          "map the share to a drive letter")
     if s.startswith("/"):
-        return ("/" + s).rstrip("/")
-    raise ValueError(f"cannot form a Claude Code absolute rule for relative path {s!r}")
+        out = ("/" + s).rstrip("/")
+        if not out:
+            raise ValueError("refusing a vault at the filesystem root /")
+        return out
+    raise ValueError(f"cannot form a Claude Code absolute rule for relative or drive-relative path {s!r}")
 
 
 def parse_seed(path: Path) -> dict:

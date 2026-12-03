@@ -106,21 +106,22 @@ abs_rule_prefix() {
   # //C:/x rule never matches (same rule as bbb.py claude_abs_rule_prefix).
   p="$(printf '%s' "$1" | tr '\\' '/')"
   case "$p" in
-    [A-Za-z]:*)
+    [A-Za-z]:/*)
       drive="$(printf '%s' "$p" | cut -c1 | tr 'A-Z' 'a-z')"
       rest="$(printf '%s' "$p" | cut -c3- | sed 's#^/*##')"
       out="$(printf '//%s/%s' "$drive" "$rest" | sed 's#/*$##')" ;;
     //*) return 1 ;;
     /*) out="$(printf '/%s' "$p" | sed 's#/*$##')" ;;
-    *) return 1 ;;
+    *) return 1 ;;  # relative, or drive-relative C:x
   esac
+  [ -n "$out" ] || return 1  # vault at / : the prefix would be empty
   printf '%s' "$out"
 }
 
 gen_domain_config() {
   # $1 = vault root, $2 = machine id, $3 = domain name, $4 = interpreter, $5 = dry_run
   v="$1" m="$2" d="$3" py="$4" dry="$5"
-  vp="$(abs_rule_prefix "$v")" || die "cannot form a Claude Code absolute rule for $v (UNC or relative path)"
+  vp="$(abs_rule_prefix "$v")" || die "cannot form a Claude Code absolute rule for $v (UNC, relative, drive-relative or / path)"
   ddir="$v/projects/$d"
   frag="$LAUNCHER_DIR/domains/$d.json"
   [ -f "$frag" ] || frag=/dev/null

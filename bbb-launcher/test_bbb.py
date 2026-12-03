@@ -318,6 +318,7 @@ RULE_CASES = [
     ("C:/Users/j/BBB", "//c/Users/j/BBB"),
     ("D:\\Obsidian\\big-beautiful-brain\\BBB", "//d/Obsidian/big-beautiful-brain/BBB"),
     ("/c/Users/j/BBB", "//c/Users/j/BBB"),
+    ("C:\\", "//c"),
 ]
 sh_fn = subprocess.run(["sed", "-n", "/^abs_rule_prefix() {/,/^}/p", str(BBB_SH)],
                        capture_output=True, text=True).stdout
@@ -330,7 +331,8 @@ for raw, want in RULE_CASES:
     check(f"bbb (sh): rule prefix {raw!r} -> {want}", r.stdout == want, r.stdout + r.stderr)
 check("known-bad: no generated prefix keeps the drive colon",
       all(":" not in bbb_mod.claude_abs_rule_prefix(raw) for raw, _ in RULE_CASES))
-for raw in ("//server/share/BBB", "\\\\server\\share\\BBB", "BBB"):
+for raw in ("//server/share/BBB", "\\\\server\\share\\BBB", "BBB",
+            "C:relative/no-slash", "C:Users\\Admin\\BBB", "C:", "/", "///"):
     try:
         bbb_mod.claude_abs_rule_prefix(raw)
         refused = False
