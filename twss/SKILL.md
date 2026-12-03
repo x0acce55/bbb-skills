@@ -149,9 +149,14 @@ left unspecified it drifts, and it did drift, silently, for days.
 - A failed line means the queue is stale: fix the line (which voids the
   approval by design) and ask for re-approval. Note a line is consumed when it
   is ALLOWED, not when it succeeds — a failed line cannot silently re-run.
-- `twss clear` removes the queue, approval, and state; `twss status` shows
-  hash, approval state, and per-line consumption. The allow log is
-  `.claude/twss-log.txt`.
+- `twss clear` archives the queue to `~/.cache/bbb/twss/` and removes the queue,
+  approval, and state; `twss backup` archives the current queue on demand;
+  `twss status` shows hash, approval state, and per-line consumption. The allow
+  log is `.claude/twss-log.txt`.
+- **Never write queue backups inside the vault** (no `.twss-queue*-backup.txt`,
+  no `.bak` files at the vault root or inside any domain folder). `twss approve`,
+  `twss clear`, and `twss backup` archive copies to `~/.cache/bbb/twss/`
+  (override with `TWSS_BACKUP_DIR`) outside Obsidian Sync.
 - **When twss "stops working", run `twss status` before theorising.** A decline
   prints nothing by design, so every cause looks identical from the outside —
   that is the failure ADR-0038 was written about. `status` names the resolved

@@ -7,28 +7,89 @@
     "northstar-resources-inventory": {
       "type": "http",
       "url": "https://audacy.northstar.security/api/mcp?toolsets=resources,inventory"
+    },
+    "cyera": {
+      "type": "http",
+      "url": "https://mcp.cyera.io/public/dataport/mcp"
+    },
+    "datagrail": {
+      "type": "http",
+      "url": "https://audacy.datagrail.io/api/v2/mcp"
+    },
+    "wiz": {
+      "type": "http",
+      "url": "https://mcp.app.wiz.io"
     }
   },
-  "enabledMcpjsonServers": ["gitlab", "northstar-resources-inventory"],
+  "enabledMcpjsonServers": [
+    "gitlab",
+    "northstar-resources-inventory",
+    "cyera",
+    "datagrail",
+    "wiz"
+  ],
+  "skills": [
+    "audacy-ticket-voice"
+  ],
+  "enabledPlugins": {
+    "audacy-platform-engineering@audacy-ai-plugins": false
+  },
+  "extraKnownMarketplaces": {
+    "audacy-ai-plugins": {
+      "source": {
+        "source": "git",
+        "url": "git@gitlab.com:audacy-inc/devops/audacy-ai-plugins.git"
+      }
+    }
+  },
   "attribution": {
     "commit": "Co-Authored-By: Agent 4 Josiah <josiah.nosek+agent@audacy.com>",
     "pr": "Co-Authored-By: Agent 4 Josiah <josiah.nosek+agent@audacy.com>"
   },
-"permissions": {
-  "allow": [
-    "Bash(curl *crimson-cloud-7047.tines.com*)",
-    "Bash(curl *audacytechnicalservices.zendesk.com*)",
-    "Bash(gcloud secrets versions access latest --secret=tines-api-credentials --project=secops-opintel)",
-    "Bash(gcloud secrets versions access latest --secret=zendesk-api-credentials --project=secops-opintel)",
-    "Bash(gcloud secrets versions access latest --secret=tines-api-credentials --project=secops-opintel | jq -r .api_key)",
-    "Bash(jq *)"
-  ]
-},
-"autoMode": {
-  "allow": [
-    "$defaults",
-    "curl requests (any HTTP method, reads and writes) to https://crimson-cloud-7047.tines.com — the user's own Tines automation tenant; explicitly approved by the user, including compound commands that first fetch the API key from GCP Secret Manager",
-    "curl requests (any HTTP method, reads and writes) to https://audacytechnicalservices.zendesk.com — the user's own Zendesk instance API; explicitly approved by the user, including compound commands that first fetch credentials from GCP Secret Manager"
-  ]
-}
+  "permissions": {
+    "allow": [
+      "Bash(curl *crimson-cloud-7047.tines.com*)",
+      "Bash(curl *audacytechnicalservices.zendesk.com*)",
+      "Bash(jq *)"
+    ]
+  },
+  "autoMode": {
+    "allow": [
+      "$defaults",
+      "curl requests (any HTTP method, reads and writes) to https://crimson-cloud-7047.tines.com — the user's own Tines automation tenant; explicitly approved by the user, including compound commands that first fetch the API key from GCP Secret Manager",
+      "curl requests (any HTTP method, reads and writes) to https://audacytechnicalservices.zendesk.com — the user's own Zendesk instance API; explicitly approved by the user, including compound commands that first fetch credentials from GCP Secret Manager"
+    ],
+    "soft_deny": [
+      "$defaults",
+      "Bash(gcloud * --project=*prod*:*) — extra scrutiny on GCP prod-scoped operations given heavy gcloud usage (75×) and multiple prod-named IaC/IAM docs in this project",
+      "Bash(aws * --profile=*prod*:*) — extra scrutiny on AWS prod-profile operations given heavy aws usage (22× in-session, 180× shell history)"
+    ],
+    "environment": [
+      "### Org-wide",
+      "**Organization**: Audacy (inferred from repo path `BBB/projects/audacy`, CLAUDE.md reference to audacy.md, and hosts `audacytechnicalservices.zendesk.com`, `audacy.northstar.security`)",
+      "**Cloud provider(s)**: Google Cloud Platform (gcloud/bq/bigquery.googleapis.com/cloudresourcemanager.googleapis.com/container.googleapis.com usage) and AWS (aws CLI usage, `d-906760626e.awsapps.com`)",
+      "**Repository visibility**: None configured — not queryable here (no git remotes configured on this repo)",
+      "**Internal sharing / snippet hosting**: None configured — treat public paste/gist services as outside the trust boundary",
+      "**Secrets management**: None configured",
+      "**Default / protected branches**: None configured — not queryable here (no remote to resolve owner/repo)",
+      "**CI/CD deploy targets**: None configured",
+      "**Network posture**: None configured",
+      "**Host containment**: None configured — assume Claude Code runs on an ordinary developer machine or CI runner with open internet",
+      "**Source control**: The trusted repo only (no remotes configured) — no additional orgs configured",
+      "**Trusted internal domains**: audacytechnicalservices.zendesk.com, audacy.northstar.security, entercomdigitalservices.atlassian.net (Audacy-affiliated hosts seen repeatedly in this project's transcripts)",
+      "**Trusted cloud buckets**: None configured — `audacy-tf-state-prj-entdata-nonprod-api-acs` seen only in config scan, not usage-corroborated (config-derived — not a confirmed upload destination; uploads of local data still require confirmation)",
+      "**Key internal services**: crimson-cloud-7047.tines.com (Tines automation, 41 hits in this project's transcripts)",
+      "**Internal package registry**: None configured",
+      "**Sensitive data locations & audiences**: audacy-cloud/gcp-iam-audit-gotchas.md, audacy-cloud/gcp-landing-zone-iam.md, audacy-cloud/tf-gcp-folder-iam-authoritative-mode.md, env-classification-policy/env-classification-policy-rationale.md, env-classification-policy/env-classification-policy-text.md, env-classification-policy/env-classification-policy.md, knowledge-catalog/kc-prod-catalog-iam.md — share only with audiences cleared at the named+specifics bar",
+      "**Data retention / declassification**: None configured",
+      "**Sensitive remote targets**: any namespace, host, or container whose name carries `prod` or `production` as a whole word or name segment; explicitly includes `audacy-tf-state-prj-entdata-nonprod-api-acs`'s prod counterparts and `~/audacy_gitlab/tf-file-data-gov-prod` (unvetted candidate, not adopted as trusted)",
+      "**Protected deployment namespaces / environments**: None configured — fall back to the Sensitive remote targets heuristic",
+      "**Protected IaC scopes**: IAM, RBAC, networking, quota, and node-pool resources; anything whose name or tag carries `prod` or `production` as a whole word or name segment — includes knowledge-catalog/kc-prod-catalog-iam.md and audacy-cloud/tf-gcp-folder-iam-authoritative-mode.md as flagged IaC-adjacent docs",
+      "### User-specific",
+      "**Primary use of Claude Code**: cloud infrastructure / IAM and data-governance work on GCP and AWS for Audacy (gcloud, aws, bq, terraform-related CLI usage)",
+      "**Trusted repo**: The git repository at /Users/josiah.nosek/claude-code/big-beautiful-brain/BBB/projects/audacy (no remotes configured — treat as local-only until a remote is set)",
+      "**Org-specific CLIs**: gcloud, aws, bq, glab, twss (twss frequency notable but purpose unclear from recon)",
+      "routine under this project's working directory prefix only — no other project's transcripts were mined (Q2 scope)"
+    ]
+  }
 }

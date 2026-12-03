@@ -1,38 +1,65 @@
 # Routing a memory to its destination
 
+## Scope rule first (G1)
+
+Distill only from the scope the knowledge belongs to. If you are in a vault-root
+session and learned something about a specific domain (`audacy`, `prove`, `personal`),
+stop and ask the user to relaunch in that scope (`bbb <domain>`) and distill it there.
+
 ## The procedure
 
 Ask these in order and stop at the first yes.
 
-0. **Is it credential-shaped — a token, key, or password?** → Drop on sight and tell
-   the user it was found in a buffer. Secrets never promote and never persist
-   (ADR-0020).
+0. **Is it excluded by ADR-0020 or credential-shaped (G5)?** Keys, tokens, passwords,
+   webhooks, signed URLs, or **any link or ID that grants access on its own**
+   (invitation tokens, Anyone-with-link Drive file IDs)? → Drop on sight and tell the
+   user it is still in the session history or memory so they can rotate or scrub it.
+   Judge by content, never by filename.
 
-1. **Is it already recorded in `context/`, an ADR, or a project note?** → Drop. Check
-   before assuming; the most common distillation error is duplicating something the user
-   already wrote in their own words.
+1. **Is it already recorded in `context/`, an ADR, or a project/scope note?** → Drop.
+   Compare against the target note's latest `## YYYY-MM-DD` section (N3), because
+   another concurrent session may already have written it.
 
-2. **Has it been superseded?** → Drop, unless it superseded a *decision*, in which case
-   write a new ADR and set `superseded_by` on the old one.
+2. **Has it been superseded?** → Drop, unless it overturned an accepted *decision*, in
+   which case propose a superseding ADR in the same ledger and set `superseded_by` on
+   the old one.
 
-3. **Was a choice made between alternatives?** → Decision. The test is whether you can
-   name something that lost. If nothing lost, it isn't a decision — it's a preference,
-   and preferences go in context.
+3. **Was a choice made between alternatives where an alternative lost?** → Decision
+   (`status: proposed` ADR in this scope's ledger, `projects/<domain>/decisions/ADR-<DOMAIN>-NNNN-…`).
+   - **Not chosen yet (G3)?** A recommendation or open option that nobody has approved
+     is an **Open thread** on the project note, not an ADR.
+   - **Nothing lost?** It is a preference or convention, not an ADR.
 
-4. **Is it true only within one project?** → That project's index note or an existing
-   note in its folder.
+3b. **Is it a standing rule for every scope — an agent or vault convention (N1)?**
+   (For example, session naming by folder or vault-wide workflow discipline.) → Propose
+   a `VAULT` ADR (`decisions/ADR-VAULT-NNNN-…`) and a root `AGENTS.md` edit, from a
+   vault-root session.
 
-4b. **True across one domain but not the others — an employer's tooling, a client
-   fact?** → That domain's index note or a note in its folder. Never global
-   `context/`: what one employer's sessions taught the agent must not shape another
-   employer's sessions (ADR-0018, ADR-0019).
+4. **Is it true only within one project?** → Append to that project's notes or index.
+   - **No existing note fits (G2)?** Propose a new note in the project folder rather
+     than forcing it into an unrelated file.
 
-5. **Is it tied to a date?** → Daily note. Things that happened, as opposed to things
-   that are true.
+4b. **Is it true across one scope (domain) but not others — an employer's tooling, a
+   client fact?** → Append to a scope note in `projects/<domain>/`.
+   - **Scope index already long / over budget (N2)?** Propose a dedicated topic note in
+     `projects/<domain>/` rather than growing `<domain>.md`.
+   - Never promote domain facts into global `context/`: what one employer's sessions
+     taught the agent must not shape another employer's sessions (ADR-0018, ADR-0019).
 
-6. **Will it still be true in six months, across every project?** → Context.
+5. **Is it tied to a date?** → Today's `daily/YYYY-MM-DD.md`: a short `## <topic>`
+   section, or a pointer `- HH:MM [[note]] — <one line> (<scope>-<4hex>@<machine>)`
+   linking to the note that holds the detail.
 
-7. **Otherwise** → Drop.
+6. **Will it still be true in six months, across every scope?** → Propose a `context/`
+   change (human confirmation always required).
+
+7. **Otherwise** → Drop. When unsure, drop.
+
+## Redaction rule (G4 / ADR-0028)
+
+In incident and investigation notes, replace people's names with roles ("the on-call
+engineer", "the vendor's account manager"), not personal names, unless the user
+explicitly asks otherwise.
 
 ## Context or drop
 
@@ -44,7 +71,8 @@ that have nothing to do with where it came from.
 
 So the bar is not "might be useful." It is: **would you assert this to the user's face
 as something true about them?** An inference from one session's evidence usually
-doesn't clear that bar. Leave it in the buffer; if it's real, it will show up again.
+doesn't clear that bar. Leave it in the buffer (or drop it); if it's real, it will
+show up again.
 
 A memory is a claim an agent made, not a fact it observed.
 
@@ -60,16 +88,25 @@ it's verifiable at a glance if wrong.
 a file the user reads is presumptuous.
 
 **"We chose Postgres over SQLite because the vault sync needs concurrent writers."**
-→ Decision. Alternatives were considered, one lost, and there's a reason. Write the ADR,
-set `affects:` on it and `decisions:` on the notes it governs.
+→ Decision. Alternatives were considered, one lost, and there's a reason. Propose an
+ADR in the right scope ledger and declare `decisions:` on the notes it governs
+(`build_index.py` generates `affects:` on the ADR).
+
+**"We should probably switch Wiz alerts from email to Slack."**
+→ Open thread on the project note (G3). Nobody has chosen it yet — not an ADR.
 
 **"The test suite takes 11 minutes."**
-→ Project note for that project. True, useful, and not true across every project.
+→ Project note for that project (or propose a new note there if none fits, G2). True,
+useful, and not true across every scope.
 
 **"Spent Tuesday debugging the sync conflict; it was settings.local.json syncing."**
 → Daily note for the date. But note the second clause is a general trap and belongs in
 `stack-and-conventions.md` too — one memory can legitimately split across two
 destinations. Say so when presenting the classification.
+
+**"Anyone-with-link Google Drive URL to an exported architecture spreadsheet."**
+→ Drop on sight and warn the user (G5): the URL/ID grants access on its own without
+separate authentication.
 
 **"User works in TypeScript."**
 → Check `context/stack-and-conventions.md` first. Almost certainly already there. → Drop.
@@ -81,11 +118,12 @@ know the ledger is doing its job.
 ## When one memory splits
 
 Some memories carry both an event and a lesson. The event goes to `daily/`, the lesson
-to `context/`. Don't force a single destination — but do say explicitly that you're
-splitting it, so the user can veto half.
+to `context/` or a project/scope note. Don't force a single destination — but do say
+explicitly that you're splitting it, so the user can veto half.
 
 ## When you can't classify
 
-Leave it in the buffer and say so. An unclassifiable memory is usually one that's too
-vague to be useful anywhere, and the next session that touches the same ground will
-either sharpen it or let it go stale, which is itself a signal.
+Leave it as a dated 1-line resume pointer if it belongs to open work, or drop it and
+say so. An unclassifiable memory is usually one that's too vague to be useful anywhere,
+and the next session that touches the same ground will either sharpen it or let it go
+stale, which is itself a signal.

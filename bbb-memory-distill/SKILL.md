@@ -1,72 +1,145 @@
 ---
 name: bbb-memory-distill
-description: Promote a machine's volatile agent memories into the BBB vault's shared layer (context, ADRs, daily notes). Use when asked to distill, flush, promote, consolidate, review or clear memories, what the agent has learned or remembered, when the memory file is long or messy, or before switching machines.
+description: Promote a machine's volatile per-scope agent memories into the BBB vault's shared layer (project notes, scope notes, ADRs, daily notes, context). Use when asked to distill, flush, promote, consolidate, review, sweep, or clear memories, what the agent has learned or remembered, when the memory file is long or messy, or before switching machines.
 ---
 
 # Distill memory into the vault
 
-A machine's buffer under `memories/<machine-id>/` is volatile working notes: things an
-agent noticed while working. The durable shared layer is `context/`, `decisions/`, and
-`daily/`. This skill moves what deserves to survive from the first into the second.
+A machine's per-scope buffer under `projects/<domain>/memories/<machine-id>/` is
+volatile working notes: things an agent noticed while working in that scope. The
+durable shared layer is `projects/<domain>/` notes, per-scope and VAULT `decisions/`,
+`daily/`, and `context/`. This skill moves what deserves to survive from the buffer
+into the shared layer.
+
+There is **no vault-root memory folder**. At the vault root (`scope = vault`), you do
+vault upkeep only and distill directly from the session into `decisions/` (VAULT
+ledger), `machines/`, or `daily/`.
+
+- **Scope boundary (G1):** If you are in a vault-root session and learned something
+  about a specific domain/scope, **stop**. Ask the user to relaunch in that scope
+  (`bbb <domain>`) and distill it there. Never write into another machine's or
+  another scope's memory folder.
 
 The reason this is a skill and not a script is that every judgment in it is a judgment.
-Deciding whether an observation is a standing truth, a decision, or a passing detail is
-exactly the part that can't be automated — and getting it wrong pollutes the layer the
-user is supposed to be able to trust.
+Deciding whether an observation is a standing truth, a decision, an open thread, or a
+passing detail is exactly the part that can't be automated — and getting it wrong
+pollutes the layer the user is supposed to be able to trust.
 
-Read `references/routing.md` in this skill before classifying anything. Read the vault's
-own `references/memory-protocol.md` (in `bbb-vault-setup`) if the memory layout is
-unclear.
+Read `references/routing.md` in this skill before classifying anything. Read
+`bbb-vault-setup/references/memory-protocol.md` if the memory layout is unclear.
 
-## Step 1: take the lock
+## Actor stamp
 
-Distillation writes to shared files, so take the lock first:
+Identify yourself at session start per `AGENTS.md` ("Who you are") and form the stamp:
 
 ```
-python <bbb-vault-setup>/scripts/memlock.py <vault> acquire --machine <machine-id> --operation distill
+<machine>/<agent>/<scope>-<4hex>
 ```
 
-If it refuses, another machine is distilling. Stop and tell the user who holds it. Do
-not break the lock on the user's behalf — offer `break --force` as something they can
-choose, and say plainly that it means overriding another session.
+Example: `audacy-macbookpro-2/claude-code/audacy-57a3`. Use it consistently:
 
-Be honest about what this lock is: advisory, and unable to close the sync propagation
-window. If two machines started within a sync interval of each other, both may hold it.
-Say so if the user seems to be relying on it as a guarantee.
+- **Distill log** (`projects/<domain>/memories/<machine-id>/distill-log.md`):
+  - Distill: `- YYYY-MM-DD HH:MM · <stamp> · distill · <scope> · <topics> → [[note1]], [[note2]]`
+  - Sweep: `- YYYY-MM-DD HH:MM · <stamp> · sweep · <scope> · <N> buffers checked, <M> over budget`
+  - Start / Done (non-home machine): `- YYYY-MM-DD HH:MM · <stamp> · start|done · <scope> · <brief note>`
+- **Dated append heading** in shared notes:
+  `## YYYY-MM-DD — <scope>-<4hex> (<agent> @ <machine>)`
+- **Daily note pointer:**
+  `- HH:MM [[note]] — <one line> (<scope>-<4hex>@<machine>)`
+- **Handover header:** full stamp (`Author: <stamp>`).
 
-For a long distillation, refresh with `heartbeat` so the TTL doesn't expire mid-run.
+## Step 1: take the lock (and check cross-machine state)
+
+Distillation writes to shared files, so take the per-scope local lock first
+(`~/.cache/bbb/distill.lock`):
+
+```
+python <bbb-vault-setup>/scripts/memlock.py acquire --scope <domain>
+```
+
+If it refuses, another session on this machine is distilling. Stop and tell
+the user who holds it. Do not break the lock on the user's behalf — offer
+`break --force` as something they can choose, and say plainly that it
+means overriding another session.
+
+Be honest about what this lock protects against and what it does not:
+
+- **Protects against:** concurrent sessions **on this machine** racing on the same
+  scope and shared notes (atomic local lock under `~/.cache/bbb/distill.lock`).
+- **Does NOT protect against:** two different machines distilling at once, because
+  `~/.cache/` does not sync.
+
+For cross-machine coordination, check `machines/machines.md` for this scope's home
+machine. If this machine is **not** the scope's home machine, inspect
+`projects/<domain>/memories/*/distill-log.md` for another machine's `start` line
+without a matching `done` in the last 24 hours; if one exists, stop and tell the user.
+Otherwise append a `start` line to this machine's `distill-log.md` before writing, and
+a `done` line after Step 6.
+
+**Concurrent sessions (N3):** Distill one session at a time under the lock. Re-read
+each target shared note (project notes, today's daily note) immediately before editing
+and dedupe against its latest `## YYYY-MM-DD` section.
+
+For a long distillation, refresh with `heartbeat` (`python <bbb-vault-setup>/scripts/memlock.py heartbeat`)
+so the lock doesn't go stale mid-run.
 
 ## Step 2: read the buffer
 
-Read `memories/<machine-id>/MEMORY.md` and every topic file beside it. Read the current
-`context/` files too — you cannot tell what's new without knowing what's already there.
+Read the current scope's buffer for this machine:
+
+- `projects/<domain>/memories/<machine-id>/MEMORY.md`
+- Every topic file beside it in that folder
+- `notes-<agent>.md` in that folder (if a non-Claude agent wrote working notes)
+- `distill-log.md` in that folder (for history and sweep cadence)
+
+Also read `context/` and the relevant scope/project index notes — you cannot tell
+what's new without knowing what's already recorded.
+
+If the tool's own default memory directory for this launch folder holds files (for
+Claude Code: `~/.claude/projects/<launch path with every / replaced by ->/memory/`),
+that is a shadow buffer that never reached the vault. List the filenames only — never
+dump their raw contents — and offer a catch-up pass.
 
 ## Step 3: classify
 
-Sort every memory into exactly one of six outcomes. `references/routing.md` has the
-full decision procedure and worked examples; the summary:
+Sort every memory into exactly one outcome. `references/routing.md` has the full
+decision procedure and worked examples; the summary:
 
 | Outcome | When |
 | --- | --- |
-| **Context** | A standing truth about the user, their goals, or their tooling |
-| **Decision** | A choice was made, with alternatives that lost |
+| **Context** | Standing truth across every scope for 6+ months (user, goals, global tooling) |
+| **VAULT rule** | Standing cross-scope agent/vault convention → `VAULT` ADR + `AGENTS.md` (N1) |
+| **Decision** | Choice made where an alternative lost → `proposed` ADR in this scope's ledger |
+| **Open thread** | Recommendation or option not yet chosen → project note open threads (G3) |
+| **Project** | Scoped to one project → existing project note, or propose a new note if none fits (G2) |
+| **Scope (Domain)** | True across one scope, never global `context/` → scope note, or topic note if index is over budget (N2) |
 | **Daily** | Something that happened on a date and stays dated |
-| **Project** | Scoped to one project; belongs in that project's notes |
-| **Domain** | True across one domain but not others; belongs in that domain's notes, never global context |
-| **Drop** | Already recorded, superseded, trivial, or an artifact of one session |
+| **Drop** | Already recorded, superseded, trivial, secret-shaped, or an artifact of one session |
 
-Two rules that matter more than the rest:
+Rules that override everything else:
 
-**When unsure between context and drop, drop it.** Context is the layer the user treats
-as true without checking. A wrong entry there is worse than a missing one, because it
-propagates into every session silently.
-
-**Secrets never promote.** Anything credential-shaped is dropped on sight and flagged
-(ADR-0020).
-
-**A memory is a claim, not a fact.** It was inferred by an agent from one session's
-evidence. Promoting it into `context/` is asserting it on the user's behalf. If you
-wouldn't defend it to them, it isn't ready.
+- **Secrets never promote (G5 / ADR-0020).** Drop on sight and tell the user it is
+  still in session history or memory so they can rotate or scrub it. This covers not
+  only keys, tokens, passwords, webhooks, and signed URLs, but **any link or ID that
+  grants access on its own** (invitation tokens, Anyone-with-link Drive file IDs).
+  Judge by content, never by filename.
+- **Scope boundary (G1).** Scope knowledge learned in a vault-root session does not
+  distill from the root; ask the user to relaunch in `bbb <domain>`.
+- **No orphan fits (G2).** If a project fact fits no existing note in the project
+  folder, propose a new note there instead of stuffing it into an unrelated file.
+- **Recommendations are not ADRs (G3).** A recommendation nobody has chosen yet goes
+  into the project note's open threads, not an ADR.
+- **Roles, not names (G4 / ADR-0028).** In incident and investigation notes, replace
+  people's names with roles ("the on-call engineer", "the vendor account manager")
+  unless the user explicitly asks otherwise.
+- **Cross-scope agent rules (N1).** Standing conventions that govern all scopes (such
+  as session naming or workflow rules) belong in root `AGENTS.md` via a `VAULT` ADR,
+  proposed from a vault-root session.
+- **Don't bloat an over-budget scope index (N2).** When `<domain>.md` is already long
+  or over budget, propose a dedicated topic note in `projects/<domain>/` instead of
+  appending to the index.
+- **When unsure between context and drop, drop it.** Context loads into every session
+  and is treated as true without re-checking. A memory is a claim, not a fact.
 
 ## Step 4: present before writing
 
@@ -75,62 +148,74 @@ memory: what it says, where you'd put it, and one clause of why.
 
 Ask them to confirm, correct, or veto. Then write only what survives that pass.
 
-This is not a formality. The whole point of a distillation step is that a human decides
-what enters the shared layer — automating it away turns this back into the thing
-ADR-0009 rejected.
+This is not a formality. The whole point of distillation is that a human decides what
+enters the shared layer — automating it away turns this back into what ADR-0009
+rejected.
 
 ## Step 5: write
 
-Follow `bbb-vault-setup`'s conventions, which the vault's own `AGENTS.md` also states:
+Follow `bbb-vault-setup`'s conventions and the vault's `AGENTS.md`:
 
-- **Append rather than create.** Add to the existing context file or project note. New
-  files are the exception.
+- **Append before you create** (except G2/N2 when no existing note fits or the scope
+  index is over budget). Use the stamped dated heading:
+  `## YYYY-MM-DD — <scope>-<4hex> (<agent> @ <machine>)`.
+- **Re-read before editing (N3):** re-read shared notes (especially today's daily note
+  and active project notes) immediately before writing, and dedupe against the latest
+  `## YYYY-MM-DD` section.
 - Update `summary` when a file's purpose widens, and always update `updated`.
-- ADRs need real `Rejected` and `Consequences` sections. A distilled decision that
-  records no alternatives isn't an ADR, it's a note — put it in context instead.
-- Cross-reference decisions both ways: `affects:` on the ADR, `decisions:` on each note.
+- **ADRs:** start `status: proposed` and include real `Rejected` and `Consequences`
+  sections. Write scope ADRs to `projects/<domain>/decisions/ADR-<DOMAIN>-NNNN-<kebab-title>.md`
+  and VAULT ADRs (from vault root only) to `decisions/ADR-VAULT-NNNN-<kebab-title>.md`.
+  Never renumber or append to legacy `ADR-0001`–`ADR-0064`.
+- **Cross-reference decisions:** declare `decisions: [<ID>]` on the affected note's
+  frontmatter. Never hand-edit `affects:` on the ADR — `build_index.py` generates it.
+- **Daily pointers:** `- HH:MM [[note]] — <one line> (<scope>-<4hex>@<machine>)`.
 - Set `up:` on anything new.
-- Regenerate indexes: `python <bbb-vault-setup>/scripts/build_index.py <vault>`
+- Regenerate indexes: `python <bbb-vault-setup>/scripts/build_index.py <vault>`.
 
-## Step 6: clear what was promoted
+## Step 6: prune the buffer (D3) and log
 
-Remove the promoted entries from `MEMORY.md` and its topic files, leaving anything not
-yet ready. A buffer that's never cleared grows until its index stops loading — only the
-first 200 lines or 25KB of `MEMORY.md` enter context each session, so entries past that
-threshold are silently invisible.
+Apply the D3 pruning rule to `projects/<domain>/memories/<machine-id>/`:
 
-Leave a short line noting the date of the last distillation and where things went.
+- **Delete** every promoted and dropped entry from `MEMORY.md` and its topic files
+  (remove topic files that become empty).
+- **Keep only** dated (`YYYY-MM-DD`) 1-line resume pointers for work still in flight,
+  each linking to the project note's open threads.
 
-## Step 7: release the lock
+A buffer that is never pruned grows until its index stops loading — Claude Code only
+loads the first 200 lines or 25 KB of `MEMORY.md` at session start, so entries past
+that threshold are silently invisible.
+
+Append one line to `projects/<domain>/memories/<machine-id>/distill-log.md` (and a
+matching `done` line if you wrote a `start` line in Step 1). **Never delete
+`distill-log.md`.**
 
 ```
-python <bbb-vault-setup>/scripts/memlock.py <vault> release --machine <machine-id>
+- YYYY-MM-DD HH:MM · <machine>/<agent>/<scope>-<4hex> · distill · <scope> · <topics> → [[note1]], [[note2]]
 ```
 
-Release even if distillation failed partway. An abandoned lock clears only after its TTL
-and blocks the other machine until then.
+For a periodic sweep (checking buffer sizes/ages across the scope):
 
-Then run `python <bbb-vault-setup>/scripts/check_vault.py <vault>` and report the result.
+```
+- YYYY-MM-DD HH:MM · <machine>/<agent>/<scope>-<4hex> · sweep · <scope> · <N> buffers checked, <M> over budget
+```
+
+## Step 7: release the lock and verify
+
+```
+python <bbb-vault-setup>/scripts/memlock.py release
+```
+
+Release even if distillation failed partway. An abandoned lock clears only after its
+TTL and blocks other sessions on this machine until then.
+
+Then run `python <bbb-vault-setup>/scripts/check_vault.py <vault>` and report the
+result.
 
 ## Handover documents
 
-If the user asks for a handover — for another agent, another machine, or a later session
-— write it after distillation, not instead of it. Distillation puts knowledge somewhere
-permanent; a handover is a pointer to work in flight.
-
-Write it to the OS temporary directory, not the vault. A handover is disposable by
-design, and anything worth keeping should have been promoted in step 5 instead.
-
-Structure:
-
-- What the work is and what state it's in
-- What was decided this session, **by link** to the ADRs — never restated
-- What's still open, and what the next session should do first
-- Which skills the next agent should use
-- Anything believed but not verified, marked as such
-
-Redact absolute paths containing the user's name, machine identifiers, and anything
-identifying from `about-me`.
-
-Do not duplicate what's now in the vault. If a handover restates an ADR, the ADR should
-have been linked instead.
+If the user asks for a handover — for another agent, another machine, or a later
+session — write it **after** distillation, not instead of it (see the `bbb-handover`
+skill). Distillation puts settled knowledge in the vault; a handover is a disposable
+pointer to work in flight, written outside the vault, carrying your actor stamp
+`<machine>/<agent>/<scope>-<4hex>` and zero secrets.

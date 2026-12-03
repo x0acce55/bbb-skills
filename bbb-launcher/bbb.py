@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""bbb.py — cross-platform (Windows + macOS + Linux) BBB vault session launcher.
+
+Stdlib-only Python port of bbb-launcher/bbb (ADR-0036, ADR-0053, Windows #10).
+
+Usage:
+    python bbb.py                              list domains and usage
+    python bbb.py <domain> [args...]           elevated session at projects/<domain>
+    python bbb.py <domain> --ro [args...]      read-only session (plan mode)
+    python bbb.py admin [--ro] [args...]       privileged session at vault root
+    python bbb.py install [--dry-run] [vault]  write seed, generate per-domain
+                                               config, update root settings,
+                                               copy domain skills, write shims
+"""
+
+import difflib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+IS_WINDOWS = platform.system() == "Windows"
+SELF = Path(__file__).resolve()
+LAUNCHER_DIR = SELF.parent
+REPO_DIR = LAUNCHER_DIR.parent
+
+SECRET_PATTERNS = (
+    (re.compile(r"\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b"), r"\1_<REDACTED>"),
+    (re.compile(r"\bglpat-[A-Za-z0-9_\-]{12,}\b"), "glpat-<REDACTED>"),
+    (re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{16,}\b"), "sk-ant-<REDACTED>"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{12,}\b"), "xox-<REDACTED>"),
+    (re.compile(r"\b(AKIA|ASIA)[0-9A-Z]{16}\b"), r"\1<REDACTED>"),
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{25,}\b"), "AIza<REDACTED>"),
+    (re.compile(r"(Bearer|Basic) [A-Za-z0-9_.+=\/-]{20,}"), r"\1 <REDACTED>"),
+)
+
+FORBIDDEN_ALLOW_EXACT = {"Bash(gcloud *)", "Bash(gcloud:*)"}
+
+
+def seed_path() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "bbb" / "env"
+    return Path.home() / ".config" / "bbb" / "env"
+
+
+def mask_secrets(text: str) -> str:
+    for rx, repl in SECRET_PATTERNS:
+        text = rx.sub(repl, text)
+    return text
+
+
+def fwd(p) -> str:
+    return str(p).replace("\\", "/")
+
+
+def claude_abs_rule_prefix(vault: Path) -> str:
+    """Format vault root for Claude Code's Edit(//abs/path) rule syntax."""
+    s = fwd(vault)
+    if s.startswith("/"):
+        return "/" + s  # -> //Users/...
+    return "//" + s     # Windows drive path -> //C:/...
+
+
+def parse_seed(path: Path) -> dict:
+    out = {}
+    if not path.is_file():
+        return out
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, _, v = line.partition("=")
+        k = k.strip()
+        if k.startswith("export "):
+            k = k[7:].strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        out[k] = v
+    return out
+
+
+def read_json(path: Path) -> dict:
+    if not path.is_file():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def clean_allow_list(items) -> list:
+    out = []
+    for item in items or []:
+        if not isinstance(item, str):
+            continue
+        if "gcloud secrets versions access" in item:
+            continue
+        if item in FORBIDDEN_ALLOW_EXACT:
+            continue
+        if item not in out:
+            out.append(item)
+    return sorted(out)
+
+
+def deep_merge(base: dict, frag: dict) -> dict:
+    merged = dict(base)
+    for k, v in frag.items():
+        if isinstance(v, dict) and isinstance(merged.get(k), dict):
+            merged[k] = deep_merge(merged[k], v)
+        else:
+            merged[k] = v
+    return merged
+
+
+def apply_or_diff(dry: bool, dst: Path, new_text: str):
+    if dry:
+        print(f"=== DIFF: {dst} ===")
+        old_lines = (
+            dst.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+            if dst.is_file()
+            else []
+        )
+        new_lines = new_text.splitlines(keepends=True)
+        fromfile = str(dst) if dst.is_file() else f"(missing: {dst})"
+        diff = "".join(
+            difflib.unified_diff(old_lines, new_lines, fromfile=fromfile, tofile=str(dst))
+        )
+        if diff:
+            sys.stdout.write(mask_secrets(diff))
+            if not diff.endswith("\n"):
+                print()
+        return
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_text(new_text, encoding="utf-8", newline="\n")
+
+
+def gen_domain_config(vault: Path, machine: str, domain: str, py: str, dry: bool):
+    ddir = vault / "projects" / domain
+    frag_path = LAUNCHER_DIR / "domains" / f"{domain}.json"
+    frag_raw = read_json(frag_path) if frag_path.is_file() else {}
+
+    vp = claude_abs_rule_prefix(vault)
+    gov = ["decisions/**", "context/**", ".claude/**", "AGENTS.md", "CLAUDE.md", "BBB.md"]
+    hook_cmd = f'"{fwd(py)}" "{fwd(vault)}/.claude/hooks/twss.py" hook'
+
+    base = {
+        "autoMemoryEnabled": True,
+        "permissions": {
+            "deny": (
+                [f"Edit({vp}/{g})" for g in gov]
+                + [f"Edit({vp}/projects/{domain}/.claude/**)"]
+                + ["Read(**/.env)", "Read(**/*.pem)", "Read(**/*.key)"]
+            ),
+            "allow": [f"Edit({vp}/projects/{domain}/.twss-queue.txt)"],
+        },
+        "sandbox": {"enabled": True, "autoAllowBashIfSandboxed": False},
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "Bash",
+                    "hooks": [{"type": "command", "command": hook_cmd, "timeout": 10}],
+                }
+            ]
+        },
+    }
+
+    frag_settings = {
+        k: v
+        for k, v in frag_raw.items()
+        if k not in ("mcpServers", "skills", "enableAllProjectMcpServers")
+    }
+    merged = deep_merge(base, frag_settings)
+    base_perms = base["permissions"]
+    frag_perms = frag_settings.get("permissions") or {}
+    merged["permissions"]["allow"] = clean_allow_list(
+        (base_perms.get("allow") or []) + (frag_perms.get("allow") or [])
+    )
+    merged["permissions"]["deny"] = sorted(
+        set((base_perms.get("deny") or []) + (frag_perms.get("deny") or []))
+    )
+
+    apply_or_diff(
+        dry,
+        ddir / ".claude" / "settings.json",
+        json.dumps(merged, indent=2, ensure_ascii=False) + "\n",
+    )
+
+    # Domain settings.local.json: per-scope autoMemoryDirectory + autoMemoryEnabled
+    local_path = ddir / ".claude" / "settings.local.json"
+    local_cfg = read_json(local_path)
+    local_cfg.pop("enableAllProjectMcpServers", None)
+    local_cfg["autoMemoryEnabled"] = True
+    local_cfg["autoMemoryDirectory"] = str(vault / "projects" / domain / "memories" / machine)
+    if isinstance(local_cfg.get("permissions"), dict) and "allow" in local_cfg["permissions"]:
+        local_cfg["permissions"]["allow"] = clean_allow_list(local_cfg["permissions"]["allow"])
+    apply_or_diff(
+        dry,
+        local_path,
+        json.dumps(local_cfg, indent=2, ensure_ascii=False) + "\n",
+    )
+
+    # Domain .mcp.json
+    mcp_servers = frag_raw.get("mcpServers") or {}
+    if mcp_servers:
+        apply_or_diff(
+            dry,
+            ddir / ".mcp.json",
+            json.dumps({"mcpServers": mcp_servers}, indent=2, ensure_ascii=False) + "\n",
+        )
+
+    # Domain-scoped skills
+    for sk in frag_raw.get("skills") or []:
+        if (REPO_DIR / sk).is_dir():
+            sk_src = REPO_DIR / sk
+        elif (Path.home() / ".claude" / "skills" / sk).is_dir():
+            sk_src = Path.home() / ".claude" / "skills" / sk
+        else:
+            print(f"  warn  skill '{sk}' not found in {REPO_DIR} or ~/.claude/skills", file=sys.stderr)
+            continue
+        sk_dst = ddir / ".claude" / "skills" / sk
+        if dry:
+            print(f"=== SKILL COPY (dry-run): {sk_src} -> {sk_dst} ===")
+            for f in sorted(sk_src.rglob("*")):
+                if not f.is_file():
+                    continue
+                rel = f.relative_to(sk_src)
+                dst_f = sk_dst / rel
+                if not dst_f.exists():
+                    print(f"  + {dst_f}")
+                elif dst_f.read_bytes() != f.read_bytes():
+                    print(f"  ~ {dst_f} (modified)")
+        else:
+            sk_dst.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(sk_src, sk_dst, dirs_exist_ok=True)
+
+    if not dry:
+        mcp_note = " + .mcp.json" if mcp_servers else ""
+        print(f"  generated projects/{domain}/.claude/settings.json + settings.local.json{mcp_note}")
+
+
+def write_shims(dry: bool):
+    if IS_WINDOWS:
+        bin_dir = Path(os.environ.get("BBB_BIN_DIR") or (Path.home() / "bin"))
+        cmd_shim = bin_dir / "bbb.cmd"
+        sh_shim = bin_dir / "bbb"
+        cmd_text = f'@echo off\r\n"{sys.executable}" "{SELF}" %*\r\n'
+        sh_text = f'#!/bin/sh\nexec "{fwd(sys.executable)}" "{fwd(SELF)}" "$@"\n'
+        if dry:
+            print(f"=== SHIM (dry-run): {cmd_shim} & {sh_shim} ===")
+            return
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        cmd_shim.write_text(cmd_text, encoding="utf-8", newline="")
+        sh_shim.write_text(sh_text, encoding="utf-8", newline="\n")
+        try:
+            sh_shim.chmod(sh_shim.stat().st_mode | 0o755)
+        except OSError:
+            pass
+        print(f"  wrote {cmd_shim} and {sh_shim}")
+    else:
+        bin_dir = Path(os.environ.get("BBB_BIN_DIR") or "/opt/homebrew/bin")
+        target = bin_dir / "bbb"
+        if dry:
+            print(f"=== SYMLINK (dry-run): {target} -> {LAUNCHER_DIR / 'bbb'} ===")
+            return
+        if bin_dir.is_dir() and os.access(bin_dir, os.W_OK):
+            if target.is_symlink() or target.exists():
+                target.unlink()
+            target.symlink_to(LAUNCHER_DIR / "bbb")
+            print(f"  linked {target} -> {LAUNCHER_DIR / 'bbb'}")
+        else:
+            print(f"  NOTE: {bin_dir} not writable — link manually")
+
+
+def do_install(argv: list) -> int:
+    dry = False
+    vault_arg = None
+    for a in argv:
+        if a in ("--dry-run", "-n"):
+            dry = True
+        elif vault_arg is None:
+            vault_arg = a
+        else:
+            print(f"bbb: unexpected argument: {a}", file=sys.stderr)
+            return 1
+
+    seed = seed_path()
+    seed_env = parse_seed(seed)
+
+    v_str = vault_arg or os.environ.get("BBB_VAULT_ROOT") or seed_env.get("BBB_VAULT_ROOT")
+    if not v_str:
+        print("bbb: install needs a vault root: bbb.py install [--dry-run] <vault-root>", file=sys.stderr)
+        return 1
+    vault = Path(v_str).expanduser().resolve()
+    if not vault.is_dir():
+        print(f"bbb: vault root does not exist: {vault}", file=sys.stderr)
+        return 1
+
+    local_json = vault / ".claude" / "settings.local.json"
+    local_cfg = read_json(local_json)
+    local_env = local_cfg.get("env") or {}
+
+    machine = local_env.get("BBB_MACHINE_ID") or seed_env.get("BBB_MACHINE_ID")
+    vault_id = local_env.get("BBB_VAULT_ID") or seed_env.get("BBB_VAULT_ID") or "bbb"
+    if not machine:
+        print(f"bbb: no BBB_MACHINE_ID in {local_json} or {seed}", file=sys.stderr)
+        return 1
+
+    py = str(Path(sys.executable).resolve())
+    print(f"  twss hook interpreter: {py}")
+
+    # 1. Seed file
+    seed_text = (
+        f"BBB_VAULT_ROOT={vault}\n"
+        f"BBB_MACHINE_ID={machine}\n"
+        f"BBB_VAULT_ID={vault_id}\n"
+    )
+    apply_or_diff(dry, seed, seed_text)
+    if not dry:
+        print(f"  wrote {seed}")
+
+    # 2. Per-domain config
+    projects_dir = vault / "projects"
+    if projects_dir.is_dir():
+        for ddir in sorted(p for p in projects_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
+            gen_domain_config(vault, machine, ddir.name, py, dry)
+
+    # 3. Vault root settings.json
+    root_json = vault / ".claude" / "settings.json"
+    root_cfg = read_json(root_json)
+    root_cfg["autoMemoryEnabled"] = False
+    root_perms = root_cfg.setdefault("permissions", {})
+    root_perms["deny"] = sorted(
+        set((root_perms.get("deny") or []) + ["Read(**/.env)", "Read(**/*.pem)", "Read(**/*.key)"])
+    )
+    apply_or_diff(dry, root_json, json.dumps(root_cfg, indent=2, ensure_ascii=False) + "\n")
+
+    # 4. Vault root settings.local.json
+    root_local = read_json(local_json)
+    root_local.pop("autoMemoryDirectory", None)
+    root_local.pop("enableAllProjectMcpServers", None)
+    root_local["autoMemoryEnabled"] = False
+    if isinstance(root_local.get("permissions"), dict) and "allow" in root_local["permissions"]:
+        root_local["permissions"]["allow"] = clean_allow_list(root_local["permissions"]["allow"])
+    apply_or_diff(dry, local_json, json.dumps(root_local, indent=2, ensure_ascii=False) + "\n")
+
+    # 5. Shims / symlink
+    write_shims(dry)
+    if dry:
+        print(f"bbb.py install --dry-run: no files were modified ({vault}, machine {machine}, vault {vault_id})")
+    else:
+        print(f"bbb.py install: done ({vault}, machine {machine}, vault {vault_id})")
+    return 0
+
+
+def usage(out=sys.stdout):
+    print("usage: bbb.py <domain> [--ro] | bbb.py admin [--ro] | bbb.py install [--dry-run] [vault-root]", file=out)
+    seed = seed_path()
+    if seed.is_file():
+        v = parse_seed(seed).get("BBB_VAULT_ROOT", "")
+        pdir = Path(v) / "projects" if v else None
+        if pdir and pdir.is_dir():
+            print(f"domains ({pdir}):", file=out)
+            for d in sorted(p for p in pdir.iterdir() if p.is_dir() and not p.name.startswith(".")):
+                print(f"  {d.name}", file=out)
+            return
+    print("no seed yet — run: bbb.py install <vault-root>", file=out)
+
+
+def main(argv=None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if not args or args[0] in ("-h", "--help"):
+        usage()
+        return 0
+
+    cmd, rest = args[0], args[1:]
+    if cmd == "install":
+        return do_install(rest)
+
+    seed = seed_path()
+    if not seed.is_file():
+        print(f"bbb: no seed at {seed} — run: bbb.py install <vault-root>", file=sys.stderr)
+        return 1
+    seed_env = parse_seed(seed)
+    v_str = seed_env.get("BBB_VAULT_ROOT", "")
+    if not v_str or not Path(v_str).is_dir():
+        print(f"bbb: vault root '{v_str}' from {seed} does not exist", file=sys.stderr)
+        return 1
+    vault = Path(v_str).resolve()
+
+    env = dict(os.environ)
+    for k in ("BBB_VAULT_ROOT", "BBB_MACHINE_ID", "BBB_VAULT_ID"):
+        if seed_env.get(k):
+            env[k] = seed_env[k]
+    env["BBB_VAULT_ROOT"] = str(vault)
+
+    local_json = vault / ".claude" / "settings.local.json"
+    if local_json.is_file():
+        local_env = (read_json(local_json).get("env") or {})
+        for k, v in local_env.items():
+            if v is not None and str(v) != "":
+                env[k] = str(v)
+        env["BBB_VAULT_ROOT"] = str(vault)
+
+    if not env.get("BBB_MACHINE_ID"):
+        print(f"bbb: BBB_MACHINE_ID unset (check {seed} or {local_json})", file=sys.stderr)
+        return 1
+
+    env["BBB_AGENT"] = "claude-code"
+
+    if cmd == "admin":
+        tier, mode, launch_dir = "privileged", "acceptEdits", vault
+        if rest and rest[0] == "--ro":
+            tier, mode, rest = "read-only", "plan", rest[1:]
+        env.pop("BBB_SESSION_DOMAIN", None)
+    else:
+        launch_dir = vault / "projects" / cmd
+        if not launch_dir.is_dir():
+            print(f"bbb: unknown domain '{cmd}'", file=sys.stderr)
+            usage(sys.stderr)
+            return 64
+        tier, mode = "elevated", "default"
+        if rest and rest[0] == "--ro":
+            tier, mode, rest = "read-only", "plan", rest[1:]
+        env["BBB_SESSION_DOMAIN"] = cmd
+
+    env["BBB_SESSION_TIER"] = tier
+    env["TWSS_ROOT"] = str(launch_dir)
+
+    claude_exe = os.environ.get("BBB_CLAUDE_BIN") or shutil.which("claude") or "claude"
+    full_cmd = [claude_exe, "--permission-mode", mode, *rest]
+
+    if os.environ.get("BBB_DRY_LAUNCH") == "1":
+        # Test hook: print resolved launch state without execing claude.
+        print(json.dumps({
+            "cwd": str(launch_dir),
+            "cmd": full_cmd,
+            "env": {k: env.get(k) for k in (
+                "BBB_VAULT_ROOT", "BBB_MACHINE_ID", "BBB_VAULT_ID",
+                "BBB_AGENT", "BBB_SESSION_DOMAIN", "BBB_SESSION_TIER", "TWSS_ROOT"
+            )},
+        }, indent=2))
+        return 0
+
+    os.chdir(launch_dir)
+    if IS_WINDOWS:
+        return subprocess.call(full_cmd, env=env)
+    os.execvpe(claude_exe, full_cmd, env)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

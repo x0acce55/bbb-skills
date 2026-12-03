@@ -1,25 +1,24 @@
 #!/bin/sh
-# bbb — launch a Claude Code session with a BBB vault identity (ADR-0019, ADR-0036).
+# bbb — launch a Claude Code session with a BBB vault identity (ADR-0036, ADR-0053).
 #
 # usage:
-#   bbb                        list domains and usage
-#   bbb <domain> [args...]     elevated session at the domain root (default mode)
-#   bbb <domain> --ro [args]   read-only session at the domain root (plan mode)
-#   bbb admin [--ro] [args]    privileged session at the vault root (acceptEdits)
-#   bbb install [vault-root]   write the seed, generate per-domain config,
-#                              ensure root credential denies, link bbb onto PATH
+#   bbb                              list domains and usage
+#   bbb <domain> [args...]           elevated session at the domain root (default mode)
+#   bbb <domain> --ro [args]         read-only session at the domain root (plan mode)
+#   bbb admin [--ro] [args]          privileged session at the vault root (acceptEdits)
+#   bbb install [--dry-run] [vault]  write seed, generate per-domain config, update
+#                                    root settings, copy domain skills, link bbb
 #
 # Extra args pass through to claude. Session config (deny rules, MCP gating,
-# sandbox, memory, hooks) does NOT ride this script — it lives in each domain's
-# generated .claude/settings.json so an unwrapped `claude` launched in a domain
-# folder is equally protected (ADR-0036). Generation is driven by the
-# domains/*.json fragments next to this script; generated files are outputs —
-# edit the fragment and re-run `bbb install`, never the output.
+# sandbox, per-scope memory, hooks) lives in each domain's generated .claude/
+# files so an unwrapped `claude` launched in a domain folder is equally
+# protected (ADR-0036). Generation is driven by domains/*.json next to this
+# script; edit the fragment and re-run `bbb install`, never the output.
 #
-# Tiers (ADR-0019): read-only -> plan; elevated -> default mode, governance
-# denies from the domain settings; privileged -> acceptEdits at the vault root,
-# where no domain settings apply (no sandbox, no governance denies — the vault
-# root's own settings.json still carries the universal credential read-denies).
+# Tiers (ADR-0053): read-only -> plan; elevated -> default mode, governance
+# denies from domain settings; privileged -> acceptEdits at the vault root,
+# where auto-memory is disabled (no root memory folder) and only universal
+# credential read-denies apply.
 
 set -eu
 
@@ -27,46 +26,75 @@ die() { echo "bbb: $*" >&2; exit 1; }
 
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 LAUNCHER_DIR="$(cd "$(dirname "$SELF")" && pwd)"
+REPO_DIR="$(cd "$LAUNCHER_DIR/.." && pwd)"
 SEED="${XDG_CONFIG_HOME:-$HOME/.config}/bbb/env"
-BIN_DIR="/opt/homebrew/bin"
+BIN_DIR="${BBB_BIN_DIR:-/opt/homebrew/bin}"
 
 command -v jq >/dev/null 2>&1 || die "jq is required"
+
+# --------------------------------------------------------------- diff helper
+
+mask_secrets() {
+  # Redact any credential-shaped values before printing dry-run diffs.
+  sed -E \
+    -e 's/(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}/\1_<REDACTED>/g' \
+    -e 's/glpat-[A-Za-z0-9_-]{12,}/glpat-<REDACTED>/g' \
+    -e 's/sk-ant-[A-Za-z0-9_-]{16,}/sk-ant-<REDACTED>/g' \
+    -e 's/xox[baprs]-[A-Za-z0-9-]{12,}/xox-<REDACTED>/g' \
+    -e 's/(AKIA|ASIA)[0-9A-Z]{16}/\1<REDACTED>/g' \
+    -e 's/AIza[0-9A-Za-z_-]{25,}/AIza<REDACTED>/g' \
+    -e 's/(Bearer|Basic) [A-Za-z0-9_.+=\/-]{20,}/\1 <REDACTED>/g'
+}
+
+apply_or_diff() {
+  # $1 = dry_run (0|1), $2 = dst path, $3 = tmp generated path
+  dry="$1" dst="$2" tmp="$3"
+  if [ "$dry" = "1" ]; then
+    echo "=== DIFF: $dst ==="
+    if [ -f "$dst" ]; then
+      diff -u "$dst" "$tmp" 2>/dev/null | mask_secrets || true
+    else
+      diff -u /dev/null "$tmp" 2>/dev/null | sed "s|^--- /dev/null|--- (missing: $dst)|" | mask_secrets || true
+    fi
+    rm -f "$tmp"
+  else
+    mkdir -p "$(dirname "$dst")"
+    mv "$tmp" "$dst"
+  fi
+}
 
 # ---------------------------------------------------------------- generation
 
 gen_domain_config() {
-  # $1 = vault root, $2 = machine id, $3 = domain name, $4 = interpreter
-  v="$1" m="$2" d="$3" py="$4"
+  # $1 = vault root, $2 = machine id, $3 = domain name, $4 = interpreter, $5 = dry_run
+  v="$1" m="$2" d="$3" py="$4" dry="$5"
   ddir="$v/projects/$d"
   frag="$LAUNCHER_DIR/domains/$d.json"
   [ -f "$frag" ] || frag=/dev/null
 
-  mkdir -p "$ddir/.claude"
+  base_tmp="$(mktemp "${TMPDIR:-/tmp}/bbb-base.XXXXXX")"
+  settings_tmp="$(mktemp "${TMPDIR:-/tmp}/bbb-settings.XXXXXX")"
+  local_tmp="$(mktemp "${TMPDIR:-/tmp}/bbb-local.XXXXXX")"
 
   # Base settings: what a domain launch loses by not reading the vault root's
-  # settings (memory, hooks), plus the tier guardrails (denies, sandbox).
-  # Absolute deny paths use Claude Code's //-prefix syntax; "/\($v)/..." with
-  # an absolute $v produces exactly that.
-  jq -n --arg v "$v" --arg m "$m" --arg d "$d" --arg py "$py" '
+  # settings (hooks), plus tier guardrails (denies, sandbox). Per-scope
+  # autoMemoryDirectory is placed in settings.local.json (per-machine file,
+  # respected by Claude Code's security contract).
+  jq -n --arg v "$v" --arg d "$d" --arg py "$py" '
     def gov: ["decisions/**", "context/**", ".claude/**",
               "AGENTS.md", "CLAUDE.md", "BBB.md"];
     {
       autoMemoryEnabled: true,
-      autoMemoryDirectory: ($v + "/memories/" + $m),
       permissions: {
         deny: (
-          # Edit(path) rules cover every file-editing tool, Write included;
-          # Write(path) deny rules are ignored by file permission checks.
-          # They bind no Bash at all, though — see ADR-0044; this is a
-          # guardrail against an agent editing governed notes, not a boundary.
+          # Edit(path) covers Edit and Write tools; does not bind Bash (ADR-0044).
+          # Domain sessions may draft ADRs in their own projects/<d>/decisions/
+          # ledger (ADR-0064), while root decisions/ remains vault-root only.
           (gov | map("Edit(/\($v)/\(.))"))
           + ["Edit(/\($v)/projects/\($d)/.claude/**)"]
           + ["Read(**/.env)", "Read(**/*.pem)", "Read(**/*.key)"]
         ),
-        # The twss queue is the one file an agent is MEANT to write: it is the
-        # proposal the user reads before approving (ADR-0043). One exact path,
-        # never a glob — a glob over .claude/twss-* would let an agent mint its
-        # own approval and self-grant auto-allow.
+        # Exact path for the twss proposal queue (ADR-0043).
         allow: ["Edit(/\($v)/projects/\($d)/.twss-queue.txt)"]
       },
       sandbox: { enabled: true, autoAllowBashIfSandboxed: false },
@@ -74,91 +102,220 @@ gen_domain_config() {
         PreToolUse: [
           { matcher: "Bash",
             hooks: [ { type: "command",
-                       # Absolute interpreter, resolved at install time (ADR-0038):
-                       # a bare python3 is the Store stub on Windows, and a hook
-                       # that cannot start is indistinguishable from one declining.
                        command: ("\"" + $py + "\" \"" + $v + "/.claude/hooks/twss.py\" hook"),
                        timeout: 10 } ] }
         ]
       }
-    }' > "$ddir/.claude/settings.json.tmp"
+    }' > "$base_tmp"
 
-  # Merge the domain fragment over the base (allow rules, autoMode,
-  # enabledMcpjsonServers). mcpServers goes to .mcp.json, not settings.
-  # permissions.allow/deny CONCATENATE: jq's * replaces arrays wholesale, so a
-  # fragment that declares its own allow list would otherwise silently drop the
-  # twss-queue rule the base just added.
+  # Merge domain fragment over base. Strip mcpServers (goes to .mcp.json) and
+  # skills (copied to .claude/skills/). Concatenate permissions.allow/deny and
+  # scrub any forbidden Secret Manager / wildcard gcloud / enableAllProjectMcpServers.
   jq -s '
-    .[0] as $base | ((.[1] // {}) | del(.mcpServers)) as $frag |
+    def clean_allow:
+      map(select(
+        (test("gcloud secrets versions access") | not)
+        and (. != "Bash(gcloud *)")
+        and (. != "Bash(gcloud:*)")
+      ));
+    .[0] as $base | ((.[1] // {}) | del(.mcpServers, .skills, .enableAllProjectMcpServers)) as $frag |
     ($base * $frag)
-    | .permissions.allow = (($base.permissions.allow // []) + ($frag.permissions.allow // []) | unique)
-    | .permissions.deny  = (($base.permissions.deny  // []) + ($frag.permissions.deny  // []) | unique)
-  ' "$ddir/.claude/settings.json.tmp" "$frag" > "$ddir/.claude/settings.json"
-  rm -f "$ddir/.claude/settings.json.tmp"
+    | .permissions.allow = ((($base.permissions.allow // []) + ($frag.permissions.allow // [])) | clean_allow | unique)
+    | .permissions.deny  = ((($base.permissions.deny  // []) + ($frag.permissions.deny  // [])) | unique)
+  ' "$base_tmp" "$frag" > "$settings_tmp"
+  rm -f "$base_tmp"
+
+  apply_or_diff "$dry" "$ddir/.claude/settings.json" "$settings_tmp"
+
+  # Domain settings.local.json: per-scope autoMemoryDirectory + autoMemoryEnabled,
+  # preserving safe existing keys while scrubbing #11 forbidden allows and
+  # enableAllProjectMcpServers.
+  existing_local="$ddir/.claude/settings.local.json"
+  if [ -f "$existing_local" ]; then
+    src_local="$existing_local"
+  else
+    src_local=/dev/null
+  fi
+  jq -s --arg mem "$v/projects/$d/memories/$m" '
+    def clean_allow:
+      map(select(
+        (test("gcloud secrets versions access") | not)
+        and (. != "Bash(gcloud *)")
+        and (. != "Bash(gcloud:*)")
+      ));
+    (.[0] // {})
+    | del(.enableAllProjectMcpServers)
+    | .autoMemoryEnabled = true
+    | .autoMemoryDirectory = $mem
+    | if (.permissions.allow // null) != null then
+        .permissions.allow |= clean_allow
+      else . end
+  ' "$src_local" > "$local_tmp"
+  apply_or_diff "$dry" "$existing_local" "$local_tmp"
 
   # Domain MCP servers, only when the fragment declares any.
   if [ "$(jq -r '(.mcpServers // {}) | length' "$frag")" -gt 0 ]; then
-    jq '{ mcpServers: .mcpServers }' "$frag" > "$ddir/.mcp.json"
+    mcp_tmp="$(mktemp "${TMPDIR:-/tmp}/bbb-mcp.XXXXXX")"
+    jq '{ mcpServers: .mcpServers }' "$frag" > "$mcp_tmp"
+    apply_or_diff "$dry" "$ddir/.mcp.json" "$mcp_tmp"
   fi
-  echo "  generated projects/$d/.claude/settings.json$( [ -f "$ddir/.mcp.json" ] && echo ' + .mcp.json' )"
+
+  # Domain-scoped skills declared in fragment["skills"], copied from repo
+  # (fallback: ~/.claude/skills/<name>).
+  for sk in $(jq -r '(.skills // [])[]' "$frag"); do
+    if [ -d "$REPO_DIR/$sk" ]; then
+      sk_src="$REPO_DIR/$sk"
+    elif [ -d "$HOME/.claude/skills/$sk" ]; then
+      sk_src="$HOME/.claude/skills/$sk"
+    else
+      echo "  warn  skill '$sk' not found in $REPO_DIR or ~/.claude/skills" >&2
+      continue
+    fi
+    sk_dst="$ddir/.claude/skills/$sk"
+    if [ "$dry" = "1" ]; then
+      echo "=== SKILL COPY (dry-run): $sk_src -> $sk_dst ==="
+      if [ -d "$sk_dst" ]; then
+        diff -ru "$sk_dst" "$sk_src" 2>/dev/null | mask_secrets || true
+      else
+        for f in "$sk_src"/*; do
+          [ -f "$f" ] && echo "  + $sk_dst/$(basename "$f")"
+        done
+      fi
+    else
+      mkdir -p "$sk_dst"
+      cp -R "$sk_src/." "$sk_dst/"
+    fi
+  done
+
+  if [ "$dry" = "0" ]; then
+    echo "  generated projects/$d/.claude/settings.json + settings.local.json$( [ -f "$ddir/.mcp.json" ] && echo ' + .mcp.json' )"
+  fi
 }
 
 do_install() {
-  v="${1:-${BBB_VAULT_ROOT:-}}"
-  [ -n "$v" ] || die "install needs a vault root: bbb install <vault-root>"
-  v="$(cd "$v" && pwd)"
-  local_json="$v/.claude/settings.local.json"
-  [ -f "$local_json" ] || die "$v is not a registered vault (no .claude/settings.local.json — run bbb-vault-setup first)"
-  m="$(jq -r '.env.BBB_MACHINE_ID // empty' "$local_json")"
-  [ -n "$m" ] || die "no BBB_MACHINE_ID in $local_json"
+  dry=0
+  v=""
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run|-n) dry=1 ;;
+      *) [ -z "$v" ] && v="$arg" || die "unexpected argument: $arg" ;;
+    esac
+  done
 
-  # Interpreter for the generated twss hook, resolved HERE and pinned by
-  # absolute path (ADR-0038). A bare `python3` in a hook command is the failure
-  # that cost two sessions on Windows, and a hook that cannot start is
-  # indistinguishable from one that declined.
+  if [ -z "$v" ]; then
+    v="${BBB_VAULT_ROOT:-}"
+    if [ -z "$v" ] && [ -f "$SEED" ]; then
+      # shellcheck disable=SC1090
+      . "$SEED"
+      v="${BBB_VAULT_ROOT:-}"
+    fi
+  fi
+  [ -n "$v" ] || die "install needs a vault root: bbb install [--dry-run] <vault-root>"
+  v="$(cd "$v" && pwd -P)"
+
+  local_json="$v/.claude/settings.local.json"
+  seed_m="" seed_vid=""
+  if [ -f "$SEED" ]; then
+    seed_m="$(sed -n 's/^BBB_MACHINE_ID=//p' "$SEED" | head -n 1)"
+    seed_vid="$(sed -n 's/^BBB_VAULT_ID=//p' "$SEED" | head -n 1)"
+  fi
+
+  m="" vid=""
+  if [ -f "$local_json" ]; then
+    m="$(jq -r '.env.BBB_MACHINE_ID // empty' "$local_json")"
+    vid="$(jq -r '.env.BBB_VAULT_ID // empty' "$local_json")"
+  fi
+  [ -n "$m" ] || m="$seed_m"
+  [ -n "$vid" ] || vid="${seed_vid:-bbb}"
+  [ -n "$m" ] || die "no BBB_MACHINE_ID in $local_json or $SEED"
+
+  # Resolve and pin absolute Python interpreter (ADR-0038).
   py="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
   [ -n "$py" ] || die "no python3/python on PATH — cannot pin the twss hook interpreter"
   case "$py" in /*) ;; *) py="$(cd "$(dirname "$py")" && pwd)/$(basename "$py")" ;; esac
   "$py" -c 'import sys' >/dev/null 2>&1 || die "'$py' cannot start — refusing to pin a dead interpreter"
   echo "  twss hook interpreter: $py"
 
-  # 1. Seed: how bbb finds the vault from anywhere. One line per vault; first wins.
-  mkdir -p "$(dirname "$SEED")"
-  printf 'BBB_VAULT_ROOT=%s\n' "$v" > "$SEED"
-  echo "  wrote $SEED"
+  # 1. Seed: vault root, machine ID, and vault ID (agent-agnostic identity).
+  seed_tmp="$(mktemp "${TMPDIR:-/tmp}/bbb-seed.XXXXXX")"
+  {
+    printf 'BBB_VAULT_ROOT=%s\n' "$v"
+    printf 'BBB_MACHINE_ID=%s\n' "$m"
+    printf 'BBB_VAULT_ID=%s\n' "$vid"
+  } > "$seed_tmp"
+  apply_or_diff "$dry" "$SEED" "$seed_tmp"
+  [ "$dry" = "0" ] && echo "  wrote $SEED"
 
   # 2. Per-domain config from fragments.
   for ddir in "$v"/projects/*/; do
-    gen_domain_config "$v" "$m" "$(basename "$ddir")" "$py"
+    [ -d "$ddir" ] || continue
+    gen_domain_config "$v" "$m" "$(basename "$ddir")" "$py" "$dry"
   done
 
-  # 3. Universal credential read-denies in the vault root's settings.json —
-  # the one deny set that must bind every tier, privileged included (ADR-0020).
+  # 3. Vault root settings.json: universal credential read-denies (ADR-0020)
+  # and autoMemoryEnabled: false (no root memory folder).
   root_json="$v/.claude/settings.json"
-  [ -f "$root_json" ] || echo '{}' > "$root_json"
-  jq '.permissions.deny = ((.permissions.deny // [])
-        + ["Read(**/.env)", "Read(**/*.pem)", "Read(**/*.key)"] | unique)' \
-    "$root_json" > "$root_json.tmp" && mv "$root_json.tmp" "$root_json"
-  echo "  ensured credential read-denies in $root_json"
+  root_tmp="$(mktemp "${TMPDIR:-/tmp}/bbb-root.XXXXXX")"
+  src_root="$root_json"
+  [ -f "$src_root" ] || src_root=/dev/null
+  jq -s '
+    (.[0] // {})
+    | .autoMemoryEnabled = false
+    | .permissions.deny = ((.permissions.deny // [])
+        + ["Read(**/.env)", "Read(**/*.pem)", "Read(**/*.key)"] | unique)
+  ' "$src_root" > "$root_tmp"
+  apply_or_diff "$dry" "$root_json" "$root_tmp"
+  [ "$dry" = "0" ] && echo "  ensured credential read-denies and autoMemoryEnabled=false in $root_json"
 
-  # 4. Link onto PATH.
+  # 4. Vault root settings.local.json: autoMemoryEnabled: false, remove root
+  # autoMemoryDirectory, and strip #11 Secret Manager allows.
+  root_local_tmp="$(mktemp "${TMPDIR:-/tmp}/bbb-root-local.XXXXXX")"
+  src_root_local="$local_json"
+  [ -f "$src_root_local" ] || src_root_local=/dev/null
+  jq -s '
+    def clean_allow:
+      map(select(
+        (test("gcloud secrets versions access") | not)
+        and (. != "Bash(gcloud *)")
+        and (. != "Bash(gcloud:*)")
+      ));
+    (.[0] // {})
+    | del(.autoMemoryDirectory, .enableAllProjectMcpServers)
+    | .autoMemoryEnabled = false
+    | if (.permissions.allow // null) != null then
+        .permissions.allow |= clean_allow
+      else . end
+  ' "$src_root_local" > "$root_local_tmp"
+  apply_or_diff "$dry" "$local_json" "$root_local_tmp"
+  [ "$dry" = "0" ] && echo "  updated $local_json (autoMemoryEnabled=false, removed autoMemoryDirectory)"
+
+  # 5. Link onto PATH.
+  if [ "$dry" = "1" ]; then
+    echo "=== SYMLINK (dry-run): $BIN_DIR/bbb -> $SELF ==="
+    echo "bbb install --dry-run: no files were modified ($v, machine $m, vault $vid)"
+    return 0
+  fi
+
   if [ -d "$BIN_DIR" ] && [ -w "$BIN_DIR" ]; then
     ln -sf "$SELF" "$BIN_DIR/bbb"
     echo "  linked $BIN_DIR/bbb -> $SELF"
   else
     echo "  NOTE: $BIN_DIR not writable — link manually: ln -sf \"$SELF\" <dir-on-PATH>/bbb"
   fi
-  echo "bbb install: done ($v, machine $m)"
+  echo "bbb install: done ($v, machine $m, vault $vid)"
 }
 
 # ------------------------------------------------------------------- launch
 
 usage() {
-  echo "usage: bbb <domain> [--ro] | bbb admin [--ro] | bbb install [vault-root]"
+  echo "usage: bbb <domain> [--ro] | bbb admin [--ro] | bbb install [--dry-run] [vault-root]"
   if [ -f "$SEED" ]; then
+    # shellcheck disable=SC1090
     . "$SEED"
     echo "domains ($BBB_VAULT_ROOT/projects):"
-    for d in "$BBB_VAULT_ROOT"/projects/*/; do echo "  $(basename "$d")"; done
+    for d in "$BBB_VAULT_ROOT"/projects/*/; do
+      [ -d "$d" ] && echo "  $(basename "$d")"
+    done
   else
     echo "no seed yet — run: bbb install <vault-root>"
   fi
@@ -173,16 +330,27 @@ case "$cmd" in
 esac
 
 [ -f "$SEED" ] || die "no seed at $SEED — run: bbb install <vault-root>"
+# shellcheck disable=SC1090
 . "$SEED"
 VAULT="${BBB_VAULT_ROOT:-}"
 [ -d "$VAULT" ] || die "vault root '$VAULT' from $SEED does not exist"
-local_json="$VAULT/.claude/settings.local.json"
-[ -f "$local_json" ] || die "no $local_json — machine not registered"
 
-# Identity the vault root's settings would have provided, exported explicitly
-# so a domain launch (which never reads that file) carries it anyway.
-eval "$(jq -r '.env | to_entries[] | "export \(.key)=\(.value | @sh)"' "$local_json")"
+# Export seed identity first so domain launches keep BBB_MACHINE_ID /
+# BBB_VAULT_ID even when root settings.local.json lacks an env block.
+[ -n "${BBB_MACHINE_ID:-}" ] && export BBB_MACHINE_ID
+[ -n "${BBB_VAULT_ID:-}" ] && export BBB_VAULT_ID
 export BBB_VAULT_ROOT="$VAULT"
+
+local_json="$VAULT/.claude/settings.local.json"
+if [ -f "$local_json" ]; then
+  # Overlay any non-empty env entries from root settings.local.json without
+  # clobbering seed values with empty strings.
+  eval "$(jq -r '(.env // {}) | to_entries[] | select((.value | tostring) != "") | "export \(.key)=\(.value | @sh)"' "$local_json")"
+  export BBB_VAULT_ROOT="$VAULT"
+fi
+[ -n "${BBB_MACHINE_ID:-}" ] || die "BBB_MACHINE_ID unset (check $SEED or $local_json)"
+
+export BBB_AGENT="claude-code"
 
 case "$cmd" in
   admin)
@@ -200,12 +368,7 @@ esac
 
 export BBB_SESSION_TIER="$TIER"
 
-# Which .claude twss keeps its approval and state in. Exported explicitly so the
-# hook (which Claude Code hands CLAUDE_PROJECT_DIR) and the user's `!` shell
-# (which it does not) resolve the SAME directory. Without it the shell inherits
-# BBB_VAULT_ROOT from the block above and falls back to the vault root, so
-# `twss approve` would mint an approval the domain's hook never reads — and the
-# only symptom is silence (ADR-0043).
+# Explicit TWSS_ROOT keeps hook (CLAUDE_PROJECT_DIR) and `!` shell in step (ADR-0043).
 export TWSS_ROOT="$DIR"
 
 cd "$DIR"

@@ -8,6 +8,10 @@ Produce a handover document that combines two things the stock `handoff` skill
 doesn't: compaction of *this conversation* AND enrichment from the *BBB vault*, so
 the receiving session starts mid-stride instead of rediscovering.
 
+Distill settled facts first (`bbb-memory-distill`) when the session produced durable
+knowledge — a handover is a disposable pointer for work still in flight, not a
+substitute for distillation.
+
 ## 0. When to hand over instead of continuing
 
 Measured on this vault (2026-09-05, 38 working sessions): 57% of all cache-creation
@@ -22,7 +26,7 @@ with a handover pays only for the handover.
 
 Two modes; pick from the arguments, or ask one question if unclear:
 
-- **Vault-connected** (default for a Claude Code session launched from the vault
+- **Vault-connected** (default for a session launched in a domain folder or the vault
   root): the doc stays lean — it *links* to vault notes rather than inlining them.
 - **Standalone** (a claude.ai chat, a person, a machine before sync — or the word
   "standalone" in the arguments): the doc inlines the load-bearing content;
@@ -43,8 +47,11 @@ Identify the task's project(s) under `$BBB_VAULT_ROOT/projects/` and gather:
 - ADRs the project's notes declare (`decisions:` fields) — the settled choices the
   next session must not re-litigate
 - durable-facts / gotcha notes in the project
-- relevant machine memories (note: memories are machine-scoped and do NOT sync —
-  anything load-bearing from memory must go into the doc itself)
+- relevant per-scope machine memories (`projects/<domain>/memories/<machine-id>/` —
+  memories **do sync** across machines via Obsidian Sync, because they are regular
+  non-hidden markdown files, but another machine only auto-loads its own `<machine-id>`
+  folder; distill settled facts first and include or link anything still load-bearing
+  for the receiving session)
 - conventions that constrain the work (data-handling rules, naming, placement
   rulings)
 
@@ -52,6 +59,16 @@ Vault-connected: render this as a **"Read these first"** list — wikilink + one
 on why it matters. Standalone: inline the essential content, condensed.
 
 ## 4. Document structure
+
+Open with a compact header carrying your actor stamp (`AGENTS.md` "Who you are"):
+
+```markdown
+- **Author:** `<machine>/<agent>/<scope>-<4hex>`
+- **Date:** `YYYY-MM-DD HH:MM`
+- **Scope:** `<domain>` (or `vault`)
+```
+
+Then include:
 
 1. **Task and current state** — what this is, where it stands, one paragraph.
 2. **Done and verified** — completed work, stated plainly, with paths.
@@ -70,6 +87,13 @@ to the clipboard per the `copy-prompt` skill's procedure (`pbcopy < file`, verif
 byte count with `pbpaste | wc -c`) and report both the path and "copied to
 clipboard (N bytes)".
 
+If working in a scope with a memory buffer, append a one-line record to
+`projects/<domain>/memories/<machine-id>/distill-log.md`:
+
+```
+- YYYY-MM-DD HH:MM · <machine>/<agent>/<scope>-<4hex> · handover · <scope> · <topic> → <handover filename>
+```
+
 Never write the handover into the vault by default — it's ephemeral. If the user
 asks to keep one (a long-running task crossing machines), add it via the
 `bbb-vault-setup` conventions as a dated section on the project index, not a new
@@ -77,6 +101,8 @@ note.
 
 ## Redaction — always
 
-No credentials, ever (ADR-0020) — reference where a secret lives, never its value.
-No PII: role-based references only, per the same rules as the import prompts. A
-standalone doc leaves the vault's trust boundary, so it gets the strictest pass.
+No credentials, ever (ADR-0020) — reference where a secret lives, never its value, and
+exclude any link or ID that grants access on its own (invitation tokens,
+Anyone-with-link Drive file IDs). No PII: role-based references only (ADR-0028), per
+the same rules as the import prompts. A standalone doc leaves the vault's trust
+boundary, so it gets the strictest pass.

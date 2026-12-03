@@ -15,12 +15,14 @@ import time
 from pathlib import Path
 
 TWSS = Path(__file__).parent / "twss.py"
+TMP_BACKUPS = Path(tempfile.mkdtemp(prefix="twss-backups-"))
 PASS, FAIL = 0, 0
 
 
 def run(mode, root, stdin=None, env_extra=None, cwd=None):
     env = dict(os.environ)
     env["CLAUDE_PROJECT_DIR"] = str(root)
+    env["TWSS_BACKUP_DIR"] = str(TMP_BACKUPS)
     for stale in ("BBB_VAULT_ROOT", "TWSS_ROOT"):
         env.pop(stale, None)
     env.update(env_extra or {})
@@ -33,6 +35,7 @@ def run_bare(mode, stdin=None, env_extra=None, cwd=None):
     """Like run(), but with NO root variables set at all — the shape of the
     user's `!` shell, which is where the hook and the CLI used to disagree."""
     env = dict(os.environ)
+    env["TWSS_BACKUP_DIR"] = str(TMP_BACKUPS)
     for stale in ("BBB_VAULT_ROOT", "TWSS_ROOT", "CLAUDE_PROJECT_DIR"):
         env.pop(stale, None)
     env.update(env_extra or {})
@@ -250,6 +253,36 @@ check("(i) approve warns that the queue opts into sandbox escapes",
       "sandbox DISABLED" in p.stdout)
 check("(i) sandbox escape with opt-in -> allow",
       is_allow(hook(root, "echo alpha", tool_input={"dangerouslyDisableSandbox": True})))
+
+# (j) ttl-expired dedupe across ticking seconds, multiline decline safety, and
+#     out-of-vault queue backups (~/.cache/bbb/twss/ via TWSS_BACKUP_DIR)
+root = fresh_root(QUEUE)
+run("approve", root)
+time.sleep(1.1)
+hook(root, "echo alpha", env_extra={"TWSS_TTL_SECONDS": "1"})
+time.sleep(1.1)  # int(age) advances by >= 1s; dedupe must still collapse it
+hook(root, "echo beta", env_extra={"TWSS_TTL_SECONDS": "1"})
+check("(j) repeated ttl-expired declines collapse even as age ticks",
+      log_text(root).count("DECLINE ttl-expired") == 1)
+
+root = fresh_root(QUEUE)
+run("approve", root)
+hook(root, "echo first\necho second")
+hook(root, "echo first\necho second")
+lt = log_text(root)
+check("(j) multiline decline stays single-line and collapses",
+      lt.count("DECLINE no-match") == 1 and "echo first\\necho second" in lt)
+
+bdir = Path(tempfile.mkdtemp(prefix="twss-bdir-"))
+root = fresh_root(QUEUE)
+p_bak = run("backup", root, env_extra={"TWSS_BACKUP_DIR": str(bdir)})
+backed = list(bdir.rglob("*.txt"))
+check("(j) twss backup writes queue to TWSS_BACKUP_DIR, not the vault",
+      p_bak.returncode == 0 and len(backed) == 1 and backed[0].read_text(encoding="utf-8") == QUEUE)
+run("clear", root, env_extra={"TWSS_BACKUP_DIR": str(bdir)})
+vault_leaks = [p for p in root.rglob("*") if "backup" in p.name or p.name.endswith(".bak")]
+check("(j) approve/backup/clear never create backup files inside the vault root",
+      not vault_leaks and not queue_path(root).exists())
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

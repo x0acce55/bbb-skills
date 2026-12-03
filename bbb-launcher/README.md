@@ -8,20 +8,22 @@ full rationale — this README is the install and operating procedure.
 ## What it does
 
 ```
-bbb <domain>            elevated session at projects/<domain> (default mode)
-bbb <domain> --ro       read-only session there (plan mode)
-bbb admin               privileged session at the vault root (acceptEdits)
-bbb admin --ro          read-only session at the vault root
-bbb                     list domains
-bbb install <vault>     (re)generate all per-machine config
+bbb <domain>                 elevated session at projects/<domain> (default mode)
+bbb <domain> --ro            read-only session there (plan mode)
+bbb admin                    privileged session at the vault root (acceptEdits)
+bbb admin --ro               read-only session at the vault root
+bbb                          list domains
+bbb install <vault>          (re)generate all per-machine config
+bbb install --dry-run <vault> preview masked diffs against disk without writing
 ```
 
-The `bbb` script exports the identity tuple (`BBB_VAULT_ROOT`, `BBB_MACHINE_ID`,
-`BBB_VAULT_ID`, `BBB_SESSION_DOMAIN`, `BBB_SESSION_TIER`), cds to the right
+The `bbb` script (and cross-platform Python port `bbb.py` for Windows/macOS/Linux)
+exports the identity tuple (`BBB_VAULT_ROOT`, `BBB_MACHINE_ID`, `BBB_VAULT_ID`,
+`BBB_AGENT=claude-code`, `BBB_SESSION_DOMAIN`, `BBB_SESSION_TIER`), cds to the right
 root, and execs `claude` with the tier's permission mode. **Nothing else rides
 the wrapper.** Deny rules, MCP gating, sandbox, memory wiring, and hooks live
-in each domain's generated `.claude/settings.json`, so a bare `claude` launched
-in a domain folder is equally protected.
+in each domain's generated `.claude/settings.json` and `.claude/settings.local.json`,
+so a bare `claude` launched in a domain folder is equally protected.
 
 ## Why generated files
 
@@ -47,12 +49,13 @@ the fragment, re-run `bbb install`, never the output.
 {
   "mcpServers":            { ...written to projects/<d>/.mcp.json... },
   "enabledMcpjsonServers": [ ...hand-written gate; the whole point... ],
+  "skills":                [ ...repo skill folders copied to projects/<d>/.claude/skills/... ],
   "permissions":           { "allow": [ ...domain-scoped allows... ] },
-  "autoMode":              { "allow": [ ...domain-scoped auto-mode grants... ] }
+  "autoMode":              { "allow": [...], "soft_deny": [...], "environment": [...] }
 }
 ```
 
-Everything except `mcpServers` merges over the generated base settings. Do NOT
+Everything except `mcpServers` and `skills` merges over the generated base settings. Do NOT
 derive `enabledMcpjsonServers` from `mcpServers` keys — the hand-list is the
 approval gate.
 
@@ -64,28 +67,36 @@ blocks are the human's to add to a fragment.
 
 ```sh
 sh bbb-launcher/bbb install /path/to/vault/BBB
+# or cross-platform (Windows / macOS / Linux, stdlib only):
+python3 bbb-launcher/bbb.py install /path/to/vault/BBB
+# preview diffs first without writing:
+sh bbb-launcher/bbb install --dry-run /path/to/vault/BBB
 ```
 
 Idempotent; re-run after adding a domain, editing a fragment, or pulling this
 repo. It:
 
-1. writes `~/.config/bbb/env` (the seed: `BBB_VAULT_ROOT=...`),
-2. generates each domain's `.claude/settings.json` (+ `.mcp.json` where the
-   fragment declares servers),
-3. ensures the vault root's `settings.json` carries the universal credential
-   read-denies (`**/.env`, `**/*.pem`, `**/*.key`) — the one deny set that
-   binds every tier, ADR-0020,
-4. symlinks `bbb` into `/opt/homebrew/bin` (adjust on non-Homebrew machines).
+1. writes `~/.config/bbb/env` (the 3-line seed: `BBB_VAULT_ROOT`, `BBB_MACHINE_ID`,
+   `BBB_VAULT_ID`),
+2. generates each domain's `.claude/settings.json`, `.claude/settings.local.json`
+   (with per-scope `autoMemoryDirectory` pointing to
+   `<vault>/projects/<domain>/memories/<machine-id>` and `autoMemoryEnabled: true`),
+   `.mcp.json` where the fragment declares servers, and domain-scoped skills under
+   `projects/<domain>/.claude/skills/`,
+3. updates the vault root's `.claude/settings.json` (universal credential read-denies
+   per ADR-0020 and `autoMemoryEnabled: false`) and `.claude/settings.local.json`
+   (`autoMemoryEnabled: false`, removing root `autoMemoryDirectory` and deprecated
+   broad `gcloud` allows),
+4. installs `bbb` into `/opt/homebrew/bin` (POSIX) or `%USERPROFILE%\bin` (`bbb` +
+   `bbb.cmd` on Windows; override with `BBB_BIN_DIR`).
 
 It does **not** trust the domain folders — that is interactive and per machine.
 See **Trust each domain once** below; until it is done the generated grants do
 not fire.
 
-Requires `jq` and a machine already registered via `bbb-vault-setup` (the
-install reads `BBB_MACHINE_ID` from the vault's `.claude/settings.local.json`).
-
-**Windows:** `bbb.ps1` does not exist yet. Until it does, prove-desktop-win
-launches sessions the old way; watch the vault's cross-machine-actions note.
+`bbb` (sh) requires `jq`; `bbb.py` uses Python 3 stdlib only (no `jq` needed, works on
+Windows `prove-desktop-win` as well as macOS/Linux). Both read `BBB_MACHINE_ID` from
+the vault's `.claude/settings.local.json` or fall back to `~/.config/bbb/env`.
 
 ## Trust each domain once (required)
 

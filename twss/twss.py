@@ -190,10 +190,63 @@ def denied(cmd):
     return None
 
 
+def _one_line(text):
+    return str(text).replace("\r", "\\r").replace("\n", "\\n")
+
+
+def _decline_key(body):
+    """Stable comparison key for consecutive decline collapsing.
+
+    ttl-expired embeds the elapsed seconds (`{int(age)}s old`), which ticks
+    every second and previously defeated dedupe — flooding twss-log.txt with
+    thousands of identical lines for one stale queue.
+    """
+    return re.sub(
+        r"^(DECLINE ttl-expired )-?\d+s old(, ttl \d+s [0-9a-f]+)$",
+        r"\1<age> old\2",
+        body,
+    )
+
+
+def backup_dir():
+    """Cache directory for archived queues — always outside the vault."""
+    override = os.environ.get("TWSS_BACKUP_DIR")
+    if override:
+        base = Path(override)
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME")
+        base = (Path(xdg) if xdg else Path.home() / ".cache") / "bbb" / "twss"
+    resolved = str(ROOT.resolve())
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", ROOT.name or "root").strip("_") or "root"
+    root_tag = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:8]
+    return base / f"{slug}-{root_tag}"
+
+
+def backup_queue(qbytes=None):
+    """Archive the current queue under ~/.cache/bbb/twss/ (never in the vault).
+
+    Returns the backup Path on success, or None if no queue exists or archiving fails.
+    """
+    try:
+        if qbytes is None:
+            if not QUEUE.exists():
+                return None
+            qbytes = QUEUE.read_bytes()
+        qhash = queue_hash(qbytes)
+        dest_dir = backup_dir()
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest = dest_dir / f"{time.strftime('%Y%m%d')}-{qhash[:12]}.txt"
+        if not dest.exists():
+            dest.write_bytes(qbytes)
+        return dest
+    except Exception:
+        return None
+
+
 def log(msg):
     try:
         with open(LOG, "a", encoding="utf-8") as f:
-            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {msg}\n")
+            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {_one_line(msg)}\n")
     except Exception:
         pass  # logging must never break a decision path
 
@@ -207,13 +260,14 @@ def decline(reason):
     call and bury the log this exists to make readable. Returns None so callers
     can `return decline(...)` and keep the silent contract plain at the call site.
     """
-    msg = f"DECLINE {reason}"
+    msg = f"DECLINE {_one_line(reason)}"
+    key = _decline_key(msg)
     try:
         with open(LOG, "rb") as f:
             f.seek(0, os.SEEK_END)
             f.seek(max(0, f.tell() - 4096))
             tail = f.read().decode("utf-8", "replace").splitlines()
-        if tail and tail[-1].split(" ", 1)[-1] == msg:
+        if tail and _decline_key(tail[-1].split(" ", 1)[-1]) == key:
             return None
     except Exception:
         pass  # never let bookkeeping affect a decision path
@@ -361,6 +415,7 @@ def cmd_approve():
               + ", ".join(f"line {n} ({r})" for n, r in blocked))
         sys.exit(2)
     CLAUDE_DIR.mkdir(parents=True, exist_ok=True)
+    backup_queue(qbytes)
     APPROVED.write_text(
         json.dumps({"hash": qhash, "approved_at": time.time()}), encoding="utf-8")
     STATE.write_text(json.dumps({qhash: []}), encoding="utf-8")
@@ -429,8 +484,23 @@ def cmd_status():
         print(render(i + 1, l, mark="done" if i in consumed else "    "))
 
 
+def cmd_backup():
+    banner()
+    if not QUEUE.exists():
+        print(f"twss: no queue file at {QUEUE}")
+        sys.exit(1)
+    dest = backup_queue()
+    if dest is None:
+        print("twss: failed to write queue backup")
+        sys.exit(1)
+    print(f"twss: archived queue to {dest}")
+
+
 def cmd_clear():
     banner()
+    archived = backup_queue()
+    if archived is not None:
+        print(f"twss: archived queue to {archived}")
     for p in (APPROVED, STATE, QUEUE):
         try:
             p.unlink()
@@ -450,8 +520,10 @@ def main():
         cmd_status()
     elif mode == "clear":
         cmd_clear()
+    elif mode == "backup":
+        cmd_backup()
     else:
-        print("usage: twss.py hook|approve|status|clear")
+        print("usage: twss.py hook|approve|status|clear|backup")
         sys.exit(64)
 
 
