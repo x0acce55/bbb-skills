@@ -8,7 +8,7 @@ is an error. Every finding is a prompt for a human judgment the tooling cannot m
 Run it monthly, or when the vault starts feeling untrustworthy.
 
 Usage:
-    python health_report.py <vault-root> [--stale-days 90] [--proposed-days 30]
+    python health_report.py <vault-root> [--stale-days 90] [--proposed-days 30] [--draft-days 30]
 """
 
 import argparse
@@ -24,6 +24,7 @@ from build_index import (  # noqa: E402
     parse_frontmatter, SKIP_NAMES, NON_PROJECT_DIRS, is_conflict, is_exempt,
 )
 from adr_ids import Ledger  # noqa: E402
+from allowlist import DRAFT_STALE_DAYS, DRAFTS_DIR  # noqa: E402
 
 LINK = re.compile(r"\[\[([^\]|#]+)")
 FENCE = re.compile(r"```.*?```", re.DOTALL)
@@ -100,6 +101,7 @@ def main():
     ap.add_argument("vault", type=Path)
     ap.add_argument("--stale-days", type=int, default=90)
     ap.add_argument("--proposed-days", type=int, default=30)
+    ap.add_argument("--draft-days", type=int, default=DRAFT_STALE_DAYS)
     args = ap.parse_args()
     vault, today, out = args.vault, date.today(), Out()
 
@@ -229,6 +231,21 @@ def main():
     out.section(
         "projects marked active but dormant", stale,
         "Either the status is wrong or the project is. Both are worth knowing.",
+    )
+
+    # 5b. Drafts nobody finished (ADR-VAULT-0005). A draft ends by moving into its
+    #     project with a real type, or by deletion with the user's yes.
+    old_drafts = []
+    for path, rel, text, fm in notes:
+        if (len(rel.parts) != 4 or rel.parts[0] != "projects"
+                or rel.parts[2] != DRAFTS_DIR or path.stem == f"{rel.parts[1]}-drafts"):
+            continue
+        touched = parse_date(fm.get("updated")) or date.fromtimestamp(path.stat().st_mtime)
+        if (today - touched).days > args.draft_days:
+            old_drafts.append(f"{rel}: not updated for {(today - touched).days} days")
+    out.section(
+        "drafts left untouched", old_drafts,
+        "Move each into its project with a real type, or delete it with the user's yes.",
     )
 
     # 6. Decisions nobody ever made.

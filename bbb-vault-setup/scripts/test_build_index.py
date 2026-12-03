@@ -214,6 +214,8 @@ def main():
     scenario_cross_scope()
     print("\ndeclined ADRs (ADR-VAULT-0006, rec G)")
     scenario_declined()
+    print("\nnon-note allowlist, hidden drafts and drafts/ (ADR-VAULT-0005, rec F)")
+    scenario_allowlist_and_drafts()
     print("\nsync conflict copies (one shared pattern list)")
     scenario_conflicts()
     print("\nscope folder names (rejected, never stripped)")
@@ -334,8 +336,10 @@ def scenario_per_scope():
         check("missing ADR link is broken", "-> [[ADR-0098]]" in o, o)
         check("gaps and letter suffixes are not reported",
               "ADR-AUDACY-0003b" not in o.split("misplaced ADRs")[-1].split("\n\n")[0], o)
-        check("memories/ and dot-file drafts are not notes",
-              "MEMORY.md" not in o and ".jit-draft" not in o, o)
+        check("memories/ and dot-file drafts are not notes (a dot-draft is only a "
+              "hidden-draft warning, ADR-VAULT-0005)",
+              "MEMORY.md" not in o and o.count(".jit-draft") == 1
+              and ".jit-draft" in o.split("warn  1 hidden drafts")[-1].split("\n\n")[0], o)
         check("scoped root ADR is accepted", "ADR-VAULT-0001" not in o, o)
 
         # Repair everything, rebuild, and the vault must come out clean.
@@ -951,6 +955,103 @@ def scenario_declined():
               and "ok    asymmetric decision references" in o, o)
         q = run("check_vault.py", vault, "--quiet").stdout
         check("warnings still print with --quiet", f"warn  5 {title}" in q, q)
+
+
+def scenario_allowlist_and_drafts():
+    """ADR-VAULT-0005: one non-note allowlist; hidden drafts warned; drafts/ indexed (rec F)."""
+    sys.path.insert(0, str(SCRIPTS))
+    import allowlist
+    import build_index
+    c = allowlist.classify
+    check("allowlist: names, folders at any depth and non-markdown are not notes",
+          all(c(p) == allowlist.NON_NOTE for p in (
+              "AGENTS.md", "projects/a/CLAUDE.md", "projects/a/CLAUDE.local.md",
+              "projects/a/memories/box/MEMORY.md", "projects/a/memories/box/topic.md",
+              ".obsidian/x.md", "projects/a/.claude/notes.md", ".git/x.md",
+              ".trash/old.md", "projects/a/x/.trash/old.md", "projects/a/notes.txt",
+              "projects/a/.mcp.json", "projects/a/.jit-form.tf", "img.png")))
+    check("allowlist: other dot-file / dot-folder markdown is a hidden draft",
+          all(c(p) == allowlist.HIDDEN_DRAFT for p in (
+              ".root-draft.md", "projects/a/.memo-v2.md", "projects/a/.hidden/inner.md",
+              "projects/a/.stversions/x.md")))
+    check("allowlist: ordinary markdown (and near-miss folder names) are notes",
+          all(c(p) == allowlist.NOTE for p in (
+              "BBB.md", "projects/a/memoriesx/b.md", "projects/a/drafts/d.md",
+              "projects/a/x/agents.md")))
+    check("build_index re-exports the one allowlist (no second copy)",
+          build_index.SKIP_NAMES is allowlist.NON_NOTE_NAMES
+          and build_index.EXEMPT_DIRS is allowlist.NON_NOTE_DIRS
+          and "drafts" in build_index.NON_PROJECT_DIRS)
+    for name in ("check_vault.py", "health_report.py", "build_index.py"):
+        src = (SCRIPTS / name).read_text()
+        check(f"{name} defines no non-note list of its own",
+              "\"CLAUDE.local.md\"" not in src and "\".trash\"" not in src)
+
+    title = "hidden drafts"
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "v"
+        make_vault(vault)
+        aud = vault / "projects" / "audacy"
+        # Not notes: never reported, never need frontmatter.
+        write(vault / ".trash" / "old.md", "no frontmatter\n")
+        write(vault / ".obsidian" / "snippet.md", "no frontmatter\n")
+        write(aud / ".claude" / "notes.md", "no frontmatter\n")
+        write(aud / "notes.txt", "plain\n")
+        write(aud / ".mcp.json", "{}\n")
+        # Hidden drafts: reported by path, never by content.
+        write(aud / ".memo-v2.md", "SECRET-CONTENT-must-not-print\n")
+        write(vault / "projects" / "personal" / ".hidden" / "inner.md", "x\n")
+        write(vault / ".root-draft.md", "x\n")
+        # A visible draft that already names the project it is headed for.
+        drafts = aud / "drafts"
+        write(drafts / "memo.md", (
+            "---\ntype: draft\nsummary: Leadership memo draft.\nup: \"[[audacy-drafts]]\"\n"
+            "domain: audacy\nproject: podcast\ncreated: 2026-08-25\nupdated: 2026-08-25\n"
+            "---\n\nbody\n"))
+        pre = run("build_index.py", vault, "--check")
+        check("build_index --check reports a drafts/ folder without its index",
+              pre.returncode == 1 and "audacy/drafts: no index note at audacy-drafts.md"
+              in pre.stdout, pre.stdout)
+        check("--check writes nothing", not (drafts / "audacy-drafts.md").exists())
+        b = run("build_index.py", vault)
+        idx = drafts / "audacy-drafts.md"
+        check("build_index creates <domain>-drafts.md listing the draft",
+              b.returncode == 0 and idx.exists() and "[[memo]]" in idx.read_text()
+              and "up: \"[[audacy]]\"" in idx.read_text(), b.stdout)
+        dom = (aud / "audacy.md").read_text()
+        check("the domain index links the drafts index, and drafts/ is not a project",
+              "### Drafts\n\n- [[audacy-drafts]] (1 drafts)" in dom
+              and "drafts/" not in dom and "[[drafts]]" not in dom, dom)
+        check("a second run is idempotent", run("build_index.py", vault, "--check").returncode == 0)
+        cv = run("check_vault.py", vault)
+        o = cv.stdout
+        check("hidden drafts warn but do not fail check_vault",
+              cv.returncode == 0 and f"warn  3 {title}" in o, o)
+        check("each hidden draft is listed by path",
+              all(p in o for p in ("projects/audacy/.memo-v2.md",
+                                   "projects/personal/.hidden/inner.md", ".root-draft.md")), o)
+        check("hidden-draft content is never printed", "SECRET-CONTENT" not in o, o)
+        check("allowlisted dot-folders, non-markdown and memories are not reported",
+              not any(p in o for p in (".trash", "snippet.md", ".claude/notes.md",
+                                       "notes.txt", ".mcp.json")), o)
+        check("a draft naming its target project is not a placement mismatch",
+              "ok    frontmatter placement mismatches" in o, o)
+        check("hidden drafts are not indexed",
+              "memo-v2" not in dom and "memo-v2" not in idx.read_text())
+        bad = run("build_index.py", vault, "--project", "audacy/drafts")
+        check("--project <domain>/drafts is refused (not a project)",
+              bad.returncode == 2 and "not a project" in bad.stderr, bad.stderr)
+
+        from datetime import date as _date
+        write(drafts / "fresh.md", (
+            "---\ntype: draft\nsummary: Fresh draft.\nup: \"[[audacy-drafts]]\"\n"
+            f"created: {_date.today()}\nupdated: {_date.today()}\n---\n\nbody\n"))
+        hr = run("health_report.py", vault).stdout
+        section_text = hr.split("drafts left untouched")[-1].split("\n\n  ")[0]
+        check("health_report flags a draft untouched for more than 30 days",
+              "projects/audacy/drafts/memo.md: not updated for" in hr, hr)
+        check("health_report leaves a fresh draft and the drafts index alone",
+              "fresh.md" not in section_text and "audacy-drafts.md" not in section_text, hr)
 
 
 def scenario_cross_scope():

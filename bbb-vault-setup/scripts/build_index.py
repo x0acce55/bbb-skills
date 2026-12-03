@@ -14,8 +14,13 @@ Decisions live in one ledger per scope (see adr_ids.py): root decisions/
 (indexed by decisions.md) and projects/<domain>/decisions/ (indexed by
 <domain>-decisions.md). Generated ADR links always use the full filename stem,
 because a bare ID is not unique (there are two ADR-0049 files). A domain's
-decisions/ and memories/ folders are not projects. machines/ at the root is
+decisions/, memories/ and drafts/ folders are not projects. machines/ at the root is
 indexed by machines.md.
+
+Drafts (ADR-VAULT-0005) live in projects/<domain>/drafts/, indexed by
+<domain>-drafts.md, which this script creates when the folder exists without it;
+the domain index links to it. What counts as a note at all is decided by
+allowlist.py, shared with check_vault and health_report.
 
 Files are written with explicit line endings, never the platform default: a
 file keeps the endings it already has (LF unless it was written on Windows), so
@@ -38,11 +43,16 @@ sys.path.insert(0, str(Path(__file__).parent))
 from adr_ids import (  # noqa: E402
     Ledger, clean_ref, invalid_ledgers, is_adr_stem, ledger_folders,
 )
+from allowlist import (  # noqa: E402
+    DRAFTS_DIR, NON_NOTE_DIRS, NON_NOTE_NAMES, classify, NOTE,
+)
 
 START = "<!-- INDEX:START -->"
 END = "<!-- INDEX:END -->"
 HOME_NAME = "BBB.md"  # pinned regardless of the vault folder's name (ADR-0015)
-SKIP_NAMES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "MEMORY.md"}
+# The non-note allowlist lives in allowlist.py (ADR-VAULT-0005); these names
+# are kept for the scripts that import them from here.
+SKIP_NAMES = NON_NOTE_NAMES
 # Sync clients leave these behind. They are not notes and must never be indexed --
 # indexing one would link the vault to a file the user is about to delete.
 # The one list: check_vault and health_report import it from here, so a file the
@@ -53,11 +63,12 @@ SKIP_NAMES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "MEMORY.md"}
 #   " (case conflict)"  Dropbox on case-insensitive filesystems
 CONFLICT_PATTERNS = ("conflicted copy", ".sync-conflict-", "conflicted-copy",
                      " (case conflict)")
-# Folders under a domain that are not projects: the scope's ADR ledger and the
-# per-scope memory buffers (projects/<domain>/memories/<machine-id>/).
-NON_PROJECT_DIRS = {"decisions", "memories"}
-# Never notes, at any depth.
-EXEMPT_DIRS = {"memories"}
+# Folders under a domain that are not projects: the scope's ADR ledger, the
+# per-scope memory buffers (projects/<domain>/memories/<machine-id>/) and the
+# domain's drafts (projects/<domain>/drafts/, ADR-VAULT-0005).
+NON_PROJECT_DIRS = {"decisions", "memories", DRAFTS_DIR}
+# Never notes, at any depth (allowlist.NON_NOTE_DIRS).
+EXEMPT_DIRS = NON_NOTE_DIRS
 MACHINES_DIR = "machines"
 
 
@@ -82,8 +93,10 @@ def write_lf(path: Path, text: str):
 
 
 def is_exempt(rel: Path) -> bool:
-    """Dot-files, dot-folders and memories/ (at any depth) are never notes."""
-    return any(part.startswith(".") or part in EXEMPT_DIRS for part in rel.parts)
+    """True for anything that is not a note (allowlist.classify): the non-note
+    names and folders, non-markdown files, and hidden drafts -- dot-files and
+    dot-folders, which check_vault reports separately but nothing indexes."""
+    return classify(rel) != NOTE
 
 
 def parse_frontmatter(text):
@@ -244,6 +257,11 @@ def build_domain_block(domain: Path, ledger=None):
     if ledger_index.exists():
         n = sum(1 for p in (domain / "decisions").glob("ADR-*.md") if is_adr_stem(p.stem))
         parts.append(f"### Decisions\n\n- [[{domain.name}-decisions]] ({n} ADRs)")
+
+    drafts_index = domain / DRAFTS_DIR / f"{domain.name}-drafts.md"
+    if drafts_index.exists():
+        n = len(collect_notes(domain / DRAFTS_DIR, f"{domain.name}-drafts"))
+        parts.append(f"### Drafts\n\n- [[{domain.name}-drafts]] ({n} drafts)")
 
     loose = collect_notes(domain, domain.name)
     if loose:
@@ -465,6 +483,45 @@ def process_domain(domain: Path, check_only: bool, ledger=None):
     )
 
 
+def drafts_index_template(domain_name: str) -> str:
+    today = date.today().isoformat()
+    return (
+        f"---\ntype: index\ndomain: {domain_name}\n"
+        f"summary: Drafts in the {domain_name} domain, each waiting to be moved into its "
+        "project with a real type or deleted (ADR-VAULT-0005).\n"
+        f"up: \"[[{domain_name}]]\"\ncreated: {today}\nupdated: {today}\n---\n\n"
+        f"# {domain_name} drafts\n\n"
+        "A draft is finished by moving it into its project folder with a real `type`, or by\n"
+        "deleting it once the user says yes. Each draft has `type: draft` and\n"
+        f"`up: \"[[{domain_name}-drafts]]\"`.\n\n"
+        f"{START}\n{END}\n"
+    )
+
+
+def process_drafts(domain: Path, check_only: bool, ledger=None):
+    """projects/<domain>/drafts/ (ADR-VAULT-0005): not a project; indexed by
+    <domain>-drafts.md, which is created here when the folder exists without it.
+    Returns None when the domain has no drafts/ folder."""
+    folder = domain / DRAFTS_DIR
+    if not folder.is_dir():
+        return None
+    stem = f"{domain.name}-drafts"
+    label = f"{domain.name}/{DRAFTS_DIR}"
+    index_path = folder / f"{stem}.md"
+    created = False
+    if not index_path.exists():
+        if check_only:
+            return "missing", f"{label}: no index note at {stem}.md (build_index creates it)"
+        write_lf(index_path, drafts_index_template(domain.name))
+        created = True
+    notes = collect_notes(folder, stem)
+    state, message = regen(index_path, build_table(notes, ledger), label,
+                           f"{len(notes)} drafts", check_only)
+    if created and state == "clean":
+        return "written", f"{label}: created {stem}.md ({len(notes)} drafts)"
+    return state, message
+
+
 def process_ledger(vault: Path, folder: Path, index_stem: str, check_only: bool):
     """Regenerate one ledger's index: decisions/decisions.md or
     projects/<domain>/decisions/<domain>-decisions.md."""
@@ -576,6 +633,9 @@ def resolve_target(projects: Path, spec: str):
     if "/" in spec:
         domain_name, _, proj_name = spec.partition("/")
         folder = projects / domain_name / proj_name
+        if proj_name in NON_PROJECT_DIRS:
+            return None, None, (f"{spec} is not a project; use --project {domain_name} "
+                                "for the whole domain")
         if not folder.is_dir():
             return None, None, f"No such project: {spec}"
         return None, folder, None
@@ -616,6 +676,9 @@ def main():
             for p in project_folders(domain):
                 results.append((p.name, process_project(p, args.check,
                                                         f"{domain.name}/{p.name}", ledger)))
+            drafts = process_drafts(domain, args.check, ledger)
+            if drafts:
+                results.append((f"{domain.name}-drafts", drafts))
             results.append((domain.name, process_domain(domain, args.check, ledger)))
             results.extend(process_decisions(args.vault, args.check, domain.name))
         else:
@@ -636,6 +699,9 @@ def main():
                         (p.name, process_project(p, args.check, f"{domain.name}/{p.name}",
                                                  ledger))
                     )
+                drafts = process_drafts(domain, args.check, ledger)
+                if drafts:
+                    results.append((f"{domain.name}-drafts", drafts))
                 results.append((domain.name, process_domain(domain, args.check, ledger)))
         results.extend(process_decisions(args.vault, args.check))
         bad_scopes = invalid_ledgers(args.vault)

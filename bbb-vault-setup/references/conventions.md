@@ -33,7 +33,7 @@ left blank — an empty field reads as "answered: nothing," which is worse than 
 
 ```yaml
 ---
-type: note            # note | index | adr | context | daily
+type: note            # note | index | adr | context | daily | draft
 summary: One sentence describing what is in this file and why it exists.
 up: "[[some-project]]"  # the note one level up. Clickable in Obsidian.
 status: active        # active | paused | done | archived   (optional)
@@ -192,6 +192,13 @@ exactly the drift the generated block exists to prevent.
 `decisions/decisions.md` (the VAULT ledger) and each `projects/<domain>/decisions/
 <domain>-decisions.md` are generated the same way, indexing that ledger's ADRs by
 number, status, and what they affect.
+
+Each `projects/<domain>/drafts/<domain>-drafts.md` is generated the same way
+(ADR-VAULT-0005): `build_index.py` creates it when `drafts/` exists, lists the drafts,
+and links it from the domain index. `drafts/` is not a project. A draft is a note with
+`type: draft` and `up: "[[<domain>-drafts]]"`; it may already carry the `project:` it is
+headed for. Never park a draft as a dot-file (`.memo-v2.md`): Obsidian hides it, and
+`check_vault.py` warns about it by path.
 
 The folder-note convention has one exemption: `projects/<domain>/memories/<machine-id>/`
 uses `MEMORY.md`,

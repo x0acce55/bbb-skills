@@ -167,6 +167,9 @@ BBB/
 │       │   └── ADR-<DOMAIN>-0001-....md
 │       ├── memories/
 │       │   └── <machine-id>/  # one buffer per machine. Never shared.
+│       ├── drafts/            # not a project (ADR-VAULT-0005)
+│       │   ├── <domain>-drafts.md  # generated draft index
+│       │   └── ...drafts      # type: draft, up: "[[<domain>-drafts]]"
 │       └── <project>/
 │           ├── <project>.md   # project index, generated block inside
 │           ├── CLAUDE.md      # one line: @<project>.md
@@ -176,6 +179,15 @@ BBB/
 
 The distillation lock is not in the vault: it is a local file,
 `~/.cache/bbb/distill.lock` (ADR-VAULT-0003).
+
+What counts as a note is one allowlist, `scripts/allowlist.py` (ADR-VAULT-0005).
+`AGENTS.md`, `CLAUDE.md`, `CLAUDE.local.md` and `MEMORY.md`, anything under
+`memories/`, `.obsidian/`, `.claude/`, `.git/` or `.trash/`, and every non-markdown
+file are not notes. Any other dot-file markdown is a **hidden draft**: Obsidian hides
+it and nothing indexes it, so `check_vault.py` warns with its path. Never write a draft
+as a dot-file; put it in `projects/<domain>/drafts/` with `type: draft`. A draft is
+finished by moving it into its project with a real `type`, or deleted once the user
+says yes; `health_report.py` flags drafts untouched for 30 days.
 
 Read `references/conventions.md` before writing any note — frontmatter schema, naming,
 linking, and the append-before-create rule. Read `references/claude-code-config.md`

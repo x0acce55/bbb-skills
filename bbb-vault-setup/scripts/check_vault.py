@@ -20,7 +20,9 @@ Reports, in order of how much trouble each one causes:
 ADRs live in one ledger per scope (adr_ids.py) and are keyed by full filename
 stem. A note under projects/<domain>/ may cite its own scope's ADRs, VAULT ADRs
 and the frozen legacy series; never another scope's (ADR-0064). Gaps in a series are fine; a letter suffix (ADR-AUDACY-0012b) repairs a
-collision. memories/ at any depth, dot-files and dot-folders are not notes.
+collision. What is a note is decided by allowlist.py (ADR-VAULT-0005): AGENTS.md,
+CLAUDE.md, CLAUDE.local.md and MEMORY.md, anything under memories/, .obsidian/,
+.claude/, .git/ or .trash/ at any depth, and every non-markdown file are not notes.
 
 Exit code is 0 when clean, 1 when anything is reported.
 
@@ -32,6 +34,9 @@ never change the exit code:
     superseded_by (only a proposed ADR can be declined); an ADR whose
     supersedes: names a declined one; a note whose decisions: names a declined
     ADR (build_index keeps a declined ADR's affects: empty).
+  - Hidden drafts (ADR-VAULT-0005): any other dot-file or dot-folder markdown,
+    listed by path only. It is not indexed; move it into
+    projects/<domain>/drafts/ or delete it, with the user's yes.
 
 Usage:
     python check_vault.py <vault-root>
@@ -54,6 +59,7 @@ from adr_ids import (  # noqa: E402
     clean_ref, collision_report, invalid_ledgers, is_adr_stem, parse_adr, scope_name,
 )
 import memlock  # noqa: E402
+from allowlist import DRAFTS_DIR, is_hidden_draft  # noqa: E402
 
 LINK = re.compile(r"\[\[([^\]|#]+)")
 FENCE = re.compile(r"```.*?```", re.DOTALL)
@@ -84,6 +90,13 @@ def iter_notes(vault: Path):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         yield path, rel, text, parse_frontmatter(text)
+
+
+def hidden_drafts(vault: Path):
+    """Dot-file / dot-folder markdown outside the allowlist (ADR-VAULT-0005).
+    Paths only: a draft is never opened, let alone quoted."""
+    return [path.relative_to(vault) for path in sorted(vault.rglob("*.md"))
+            if is_hidden_draft(path.relative_to(vault)) and not is_conflict(path)]
 
 
 def as_list(value):
@@ -257,6 +270,8 @@ def main():
         fm_project = str(fm.get("project") or "").strip()
         if fm_domain and fm_domain != path_domain:
             misplaced.append(f"{rel}: domain: '{fm_domain}' but the path says '{path_domain}'")
+        if path_project == DRAFTS_DIR:
+            continue      # a draft may already name the project it is headed for
         if fm_project:
             if path_project is None and fm_project != path_domain:
                 misplaced.append(
@@ -327,6 +342,9 @@ def main():
     asymmetric += [f"{rel} lists {ref}, which does not exist" for rel, ref in dangling]
     section("asymmetric decision references", asymmetric, str)
     warn("ADR status warnings (ADR-VAULT-0006)", status_warnings)
+    warn("hidden drafts (dot-file markdown: invisible in Obsidian and unindexed -- "
+         "move into projects/<domain>/drafts/ or delete, with the user's yes)",
+         hidden_drafts(vault))
 
     section(
         "ambiguous ADR citations (bare ID shared by several ADRs -- cite the full stem)",
