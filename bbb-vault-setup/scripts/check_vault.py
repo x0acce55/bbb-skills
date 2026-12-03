@@ -14,6 +14,7 @@ Reports, in order of how much trouble each one causes:
   9. Duplicate and misplaced ADR IDs         - same ID twice, or ID in the wrong ledger
  10. Index drift                             - folder contents not in the index
  11. Stale distillation lock                 - a crashed session still holding it
+ 12. Invalid scope ledgers                  - decisions/ under a folder that is not a-z
 
 ADRs live in one ledger per scope (adr_ids.py) and are keyed by full filename
 stem. Gaps in a series are fine; a letter suffix (ADR-AUDACY-0012b) repairs a
@@ -36,7 +37,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 from build_index import (  # noqa: E402
     parse_frontmatter, SKIP_NAMES, CONFLICT_PATTERNS, is_conflict, is_exempt,
 )
-from adr_ids import Ledger, KNOWN_LEGACY_DUPLICATES, clean_ref, is_adr_stem  # noqa: E402
+from adr_ids import (  # noqa: E402
+    Ledger, KNOWN_LEGACY_DUPLICATES, clean_ref, invalid_ledgers, is_adr_stem,
+)
 import memlock  # noqa: E402
 
 LINK = re.compile(r"\[\[([^\]|#]+)")
@@ -245,6 +248,8 @@ def main():
         for line in known_dups:
             print(f"  ok    known legacy duplicate, cited by full stem: {line}")
     section("misplaced ADRs (ID shape does not match its ledger)", ledger.misplaced(), str)
+    section("invalid scope ledgers (skipped: domain folder cannot name a scope)",
+            invalid_ledgers(vault), str)
 
     # Index drift, delegated to the generator
     print()

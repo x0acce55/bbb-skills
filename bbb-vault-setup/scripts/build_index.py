@@ -35,7 +35,9 @@ from datetime import date
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from adr_ids import Ledger, clean_ref, is_adr_stem, ledger_folders  # noqa: E402
+from adr_ids import (  # noqa: E402
+    Ledger, clean_ref, invalid_ledgers, is_adr_stem, ledger_folders,
+)
 
 START = "<!-- INDEX:START -->"
 END = "<!-- INDEX:END -->"
@@ -629,6 +631,10 @@ def main():
                     )
                 results.append((domain.name, process_domain(domain, args.check, ledger)))
         results.extend(process_decisions(args.vault, args.check))
+        bad_scopes = invalid_ledgers(args.vault)
+        if bad_scopes:
+            results.append(("scopes", ("warn", "scopes: ledger skipped -- "
+                                       + "; ".join(bad_scopes))))
         results.append(("machines", process_machines(args.vault, args.check, ledger)))
         results.append(("daily", process_daily(args.vault, args.check)))
         results.append(("home", process_home(args.vault, args.check)))

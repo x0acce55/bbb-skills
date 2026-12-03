@@ -151,9 +151,13 @@ check(
 
 # --- ADR identifiers (adr_ids) ------------------------------------------------
 
+import shutil  # noqa: E402
 import tempfile  # noqa: E402
 
-from adr_ids import Ledger, clean_ref, parse_adr, scope_name  # noqa: E402
+from adr_ids import (  # noqa: E402
+    Ledger, ScopeNameError, clean_ref, invalid_ledgers, ledger_folders, parse_adr,
+    scope_name,
+)
 
 
 def pid(s):
@@ -173,7 +177,21 @@ check("not an ADR: lowercase scope", pid("ADR-audacy-0001"), None)
 check("not an ADR: digits run on", pid("ADR-00123"), None)
 check("clean_ref strips quotes, brackets, alias, heading, path",
       clean_ref('"[[decisions/ADR-0001-x#Context|alias]]"'), "ADR-0001-x")
-check("scope_name upper-cases and drops non-letters", scope_name("prove-2"), "PROVE")
+check("scope_name upper-cases a valid domain", scope_name("prove"), "PROVE")
+
+
+def scope_err(name):
+    try:
+        scope_name(name)
+    except ScopeNameError as exc:
+        return str(exc)
+    return None
+
+
+for bad in ("prove-2", "prove2", "Prove", "pro_ve", "", "vault"):
+    check(f"known-bad: scope_name rejects {bad!r} instead of stripping it",
+          scope_err(bad) is not None, True)
+check("'vault' is rejected as reserved", "reserved" in (scope_err("vault") or ""), True)
 
 with tempfile.TemporaryDirectory() as tmp:
     v = Path(tmp)
@@ -199,6 +217,22 @@ with tempfile.TemporaryDirectory() as tmp:
     check("duplicates", led.duplicates(), {"ADR-0049": ["ADR-0049-a", "ADR-0049-b"]})
     check("display: unique ID is short, shared ID is the stem",
           (led.display("ADR-0001-only"), led.display("ADR-0049-a")), ("ADR-0001", "ADR-0049-a"))
+    check("valid ledgers are kept", sorted(s for _f, s, _i in ledger_folders(v)),
+          ["AUDACY", "VAULT"])
+    check("known-good: no invalid ledgers", invalid_ledgers(v), [])
+    for rel in ("projects/prove-2/decisions/ADR-PROVE-0001-x.md",
+                "projects/vault/decisions/ADR-VAULT-0009-x.md"):
+        (v / rel).parent.mkdir(parents=True, exist_ok=True)
+        (v / rel).write_text("---\ntype: adr\n---\n", encoding="utf-8")
+    bad = invalid_ledgers(v)
+    check("known-bad: prove-2 and vault ledgers are reported, not merged",
+          (len(bad), any("prove-2" in b for b in bad), any("reserved" in b for b in bad)),
+          (2, True, True))
+    check("invalid ledgers contribute no ADRs",
+          ("ADR-PROVE-0001-x" in Ledger(v), "ADR-VAULT-0009-x" in Ledger(v)), (False, False))
+    for rel in ("projects/prove-2", "projects/vault"):
+        shutil.rmtree(v / rel)
+    led = Ledger(v)
     mis = led.misplaced()
     check("misplaced: legacy ID in scope ledger, legacy past freeze, wrong scope",
           (len(mis), any("ADR-0007" in m and "legacy-format" in m for m in mis),

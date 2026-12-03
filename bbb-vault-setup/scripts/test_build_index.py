@@ -209,6 +209,8 @@ def main():
     scenario_verify_setup()
     print("\nsync conflict copies (one shared pattern list)")
     scenario_conflicts()
+    print("\nscope folder names (rejected, never stripped)")
+    scenario_scope_names()
     shutil.rmtree(ISOLATION, ignore_errors=True)
 
     print()
@@ -509,6 +511,31 @@ def scenario_conflicts():
         run("build_index.py", vault)
         cv = run("check_vault.py", vault)
         check("known-good: clean once the copies are merged", cv.returncode == 0, cv.stdout)
+
+
+def scenario_scope_names():
+    """A ledger under projects/prove-2/ or projects/vault/ is skipped and reported (#12)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "v"
+        make_vault(vault)
+        run("build_index.py", vault)
+        cv = run("check_vault.py", vault)
+        check("known-good: base vault has no invalid scope ledgers",
+              cv.returncode == 0 and "ok    invalid scope ledgers" in cv.stdout, cv.stdout)
+        for dom in ("prove-2", "vault"):
+            adr(vault / "projects" / dom / "decisions" / "ADR-PROVE-0001-x.md"
+                if dom == "prove-2" else
+                vault / "projects" / dom / "decisions" / "ADR-VAULT-0009-x.md",
+                f"{dom} ADR", f"{dom}-decisions")
+        b = run("build_index.py", vault)
+        check("known-bad: build_index warns and skips the invalid ledgers",
+              " warn " in b.stdout and "prove-2" in b.stdout and "reserved" in b.stdout,
+              b.stdout + b.stderr)
+        cv = run("check_vault.py", vault)
+        o = cv.stdout
+        check("known-bad: check_vault reports both invalid scope ledgers",
+              cv.returncode == 1 and "2 invalid scope ledgers" in o
+              and "projects/prove-2/decisions" in o and "projects/vault/decisions" in o, o)
 
 
 if __name__ == "__main__":

@@ -78,16 +78,41 @@ def clean_ref(ref):
         .split("/")[-1].strip()
 
 
+# A domain folder names a scope only if it is lower-case letters and nothing
+# else. Stripping instead of rejecting would let 'prove-2' and 'prove2' both
+# become PROVE and silently share one numbering series with 'prove'.
+SCOPE_FOLDER_RE = re.compile(r"[a-z]+")
+# 'vault' is the root scope (ADR-VAULT-*, root decisions/); a domain folder of
+# that name would put a second VAULT series under projects/.
+RESERVED_SCOPE_FOLDERS = {ROOT_SCOPE.lower()}
+
+
+class ScopeNameError(ValueError):
+    pass
+
+
 def scope_name(domain):
-    return re.sub(r"[^A-Z]", "", domain.upper())
+    """'audacy' -> 'AUDACY'. Raises ScopeNameError rather than guessing."""
+    if domain in RESERVED_SCOPE_FOLDERS:
+        raise ScopeNameError(
+            f"'{domain}' is reserved for the root scope (ADR-{ROOT_SCOPE}-* lives in "
+            "root decisions/); rename the domain folder")
+    if not SCOPE_FOLDER_RE.fullmatch(domain or ""):
+        raise ScopeNameError(
+            f"'{domain}' cannot name a scope: domain folders that hold a ledger must "
+            "be lower-case letters a-z only; rename the folder")
+    return domain.upper()
 
 
-def ledger_folders(vault: Path):
+def ledger_folders(vault: Path, problems=None):
     """[(folder, scope, index_stem)] for every ledger that exists on disk.
 
     The root ledger's index is decisions.md. A scope ledger's index is
     <domain>-decisions.md, because note basenames are unique vault-wide
     (ADR-0014) and a second decisions.md would make [[decisions]] ambiguous.
+
+    A ledger under a domain folder that cannot name a scope is skipped, never
+    renamed on the fly; pass a list as `problems` to collect why.
     """
     out = []
     root = vault / LEDGER_DIR
@@ -98,9 +123,23 @@ def ledger_folders(vault: Path):
         for domain in sorted(p for p in projects.iterdir()
                              if p.is_dir() and not p.name.startswith(".")):
             folder = domain / LEDGER_DIR
-            if folder.is_dir():
-                out.append((folder, scope_name(domain.name), f"{domain.name}-decisions"))
+            if not folder.is_dir():
+                continue
+            try:
+                scope = scope_name(domain.name)
+            except ScopeNameError as exc:
+                if problems is not None:
+                    problems.append(f"{folder.relative_to(vault).as_posix()}: {exc}")
+                continue
+            out.append((folder, scope, f"{domain.name}-decisions"))
     return out
+
+
+def invalid_ledgers(vault: Path):
+    """Messages for every ledger folder skipped because its domain name is invalid."""
+    problems = []
+    ledger_folders(vault, problems)
+    return problems
 
 
 def adr_files(folder: Path):
