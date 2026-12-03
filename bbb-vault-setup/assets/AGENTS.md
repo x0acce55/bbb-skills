@@ -9,19 +9,22 @@ something they wrote by hand and care about.
 Start at [[BBB]], the home note. From there everything is reachable by following links.
 
 - `context/` — background the user wrote. Assume it is true.
-- `decisions/` — architecture decision records. Append-only. Index at [[decisions]].
+- `decisions/` — the VAULT decision ledger. Append-only. Index at [[decisions]]. Each
+  domain keeps its own ledger in `projects/<domain>/decisions/`.
 - `projects/<domain>/<project>/` — work partitioned by domain (an employer, a
   client, or `personal`). Entry points are `<domain>.md` and `<project>.md`.
+- `projects/<domain>/memories/<machine-id>/` — agents' working notes for one scope on
+  one machine. Evidence, not fact, and not shared between machines or scopes. The
+  vault root has no memory folder.
+- `machines/` — the machine registry and the cross-machine action queue.
 - `daily/` — dated capture, `YYYY-MM-DD.md`.
-- `memories/<machine-id>/` — an agent's own working notes for one machine. Evidence,
-  not fact, and not shared between machines.
 
 Read `context/about-me.md` and `context/goals.md` before starting a task. For work
 inside a project, the project's index note is its context and its current state.
 
 Already in your context at launch, so never open them again with Read or `cat`:
-`AGENTS.md` (imported by `CLAUDE.md`), your machine's `memories/<machine-id>/MEMORY.md`,
-and the index note that a folder's `CLAUDE.md` imports once you work there. Re-reading
+`AGENTS.md` (imported by `CLAUDE.md`), Claude Code's `MEMORY.md` for the scope you
+launched in, and the index note that a folder's `CLAUDE.md` imports once you work there. Re-reading
 them re-enters the same text as a tool result.
 
 ## This vault has a setup skill — use it
@@ -106,7 +109,7 @@ regeneration. Declare the relationship on the note.
 
 - Never delete a note without asking.
 - Never edit anything in `context/` without asking — those are the user's own words.
-- Never hand-edit another machine's directory under `memories/`.
+- Never hand-edit another machine's or another scope's `memories/` folder.
 - `kebab-case` for files and folders; note basenames unique across the whole vault,
   since Obsidian resolves `[[links]]` globally; avoid `[` and `]` in filenames.
 - When something in a daily note turns out to be permanently true, propose promoting it

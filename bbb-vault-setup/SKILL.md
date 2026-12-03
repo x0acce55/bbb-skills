@@ -64,7 +64,9 @@ python scripts/verify_setup.py [vault-root]
 ```
 
 It locates the vault from the argument, then `$BBB_VAULT_ROOT`, then by walking up from
-the current directory looking for `.obsidian/`. Then it reports whether the vault was
+the current directory looking for `.obsidian/` and `BBB.md`, then from the seed file
+(Step 3). It reads the machine ID from `$BBB_MACHINE_ID`, then the seed, then a legacy
+`env` block in the root `settings.local.json`. Then it reports whether the vault was
 found and whether this machine is registered against it.
 
 Report the result to the user in plain terms — "vault found at X, this machine is
@@ -86,46 +88,48 @@ Those accumulate the user's own writing.
 
 ## Step 3: register this machine
 
-Every machine that touches the vault gets a `.claude/settings.local.json`. This is what
-makes the vault self-locating and gives each machine its own memory buffer.
+A machine is registered when it has a **seed file** and a block in the machine
+registry. The seed is how every agent, not only Claude Code, learns the machine and the
+vault (ADR-VAULT-0002). Its path is `$BBB_SEED_FILE`, else `$XDG_CONFIG_HOME/bbb/env`,
+else `~/.config/bbb/env` (Windows: `%USERPROFILE%\.config\bbb\env`):
 
-Copy `assets/claude/settings.local.json` to `<vault>/.claude/settings.local.json` and
-replace the placeholders with the absolute vault path and the machine and vault
-identifiers from Step 1:
-
-```json
-{
-  "autoMemoryDirectory": "C:\\Users\\Admin\\Obsidian\\big-beautiful-brain\\BBB\\memories\\desktop-win",
-  "env": {
-    "BBB_VAULT_ROOT": "C:\\Users\\Admin\\Obsidian\\big-beautiful-brain\\BBB",
-    "BBB_MACHINE_ID": "desktop-win",
-    "BBB_VAULT_ID": "bbb",
-    "BBB_SETUP_SKILL": "bbb-vault-setup",
-    "BBB_SETUP_SOURCE": "github-bbb-agent:x0acce55/bbb-skills.git"
-  }
-}
+```
+BBB_VAULT_ROOT='C:\Users\Admin\Obsidian\big-beautiful-brain\BBB'
+BBB_MACHINE_ID='desktop-win'
+BBB_VAULT_ID='bbb'
+BBB_SETUP_SKILL='bbb-vault-setup'
+BBB_SETUP_SOURCE='github-bbb-agent:x0acce55/bbb-skills.git'
 ```
 
-Windows paths are doubled-backslashed because the file is JSON. On macOS or Linux use a
-plain absolute path or one starting with `~/`.
+Values are single-quoted and the file is parsed, never sourced: tools read only its
+`BBB_*` keys. It lives outside the vault, so it never syncs. `BBB_SETUP_SOURCE` is the
+clone URL this skill came from: the bbb-skills repo through the standard per-machine
+host alias (see the vault's machine-onboarding note, § Skills repo and SSH key).
+`verify_setup.py` warns while it is empty.
 
-`env` values are exported into the session, so `$BBB_VAULT_ROOT` is available to any
-command the agent runs and the vault becomes locatable from any working directory.
-`BBB_SETUP_SOURCE` is the clone URL this skill came from: the bbb-skills repo through
-the standard per-machine host alias, `github-bbb-agent:x0acce55/bbb-skills.git` (see
-the vault's machine-onboarding note, § Skills repo and SSH key). `verify_setup.py`
-warns while it is empty.
+1. **Run `bbb install <vault>`** from the bbb-skills repo (`bbb-launcher/bbb` on
+   macOS/Linux, `python bbb-launcher/bbb.py` anywhere, including Windows). It writes the
+   seed, then generates each domain's `.claude/settings.json`,
+   `.claude/settings.local.json` and `.mcp.json` from `bbb-launcher/domains/<domain>.json`.
+   The domain `settings.local.json` points `autoMemoryDirectory` at
+   `<vault>/projects/<domain>/memories/<machine-id>` (ADR-VAULT-0001). The root's
+   `settings.local.json` gets `autoMemoryEnabled: false` and no memory path. Without
+   the launcher, write the seed by hand and copy `assets/claude/settings.local.json`
+   (root: memory off) into `<vault>/.claude/`.
+2. **Add a `## <machine-id>` block to `machines/machines.md`** with a
+   `- Hostname: <hostname>` line. `verify_setup.py` cross-checks it, and the registry
+   also records each scope's home machine for distilling (ADR-VAULT-0003).
+3. **Trust each domain folder once** in Claude Code (see `bbb-launcher/README.md`);
+   until then the generated permissions don't fire.
+4. Confirm with `verify_setup.py` that it now exits 0.
 
-Then create `memories/<machine-id>/`, copy `assets/gitignore` to `<vault>/.gitignore` if
-the vault is a git repo, and confirm with `verify_setup.py` that it now exits 0.
-
-**`settings.local.json` must be excluded from sync.** If it reaches another machine,
-that machine inherits this one's memory path and the per-machine separation silently
-collapses. `verify_setup.py` checks this. `.gitignore` covers it for git; under
-Obsidian Sync the exclusion is automatic, because Obsidian Sync never syncs hidden
-files or folders — which also means nothing under `.claude/` reaches other machines
-that way, and each machine gets its config from this skill. For Syncthing or a cloud
-client, add the exclusion in that client's settings explicitly.
+**`.claude/` must not sync.** If a domain's `settings.local.json` reached another
+machine, that machine would write into this one's memory buffer. Obsidian Sync skips
+hidden folders other than `.obsidian/`, so nothing under `.claude/` travels that way;
+each machine generates its own with `bbb install`. If the vault is a git repo, copy
+`assets/gitignore` to `<vault>/.gitignore`. For Syncthing or a cloud client, exclude
+`.claude/` in that client explicitly. `verify_setup.py` checks git when a `.git`
+folder exists, and warns when it can't identify the sync tool.
 
 ## What to do next
 
@@ -142,30 +146,41 @@ BBB/
 ├── AGENTS.md                  # all instructions. Agent-agnostic.
 ├── CLAUDE.md                  # @AGENTS.md + Claude-only additions
 ├── .claude/
-│   ├── settings.json          # shared config
-│   └── settings.local.json    # this machine's memory path. Not synced.
+│   ├── settings.json          # vault-wide config (credential read-denies)
+│   └── settings.local.json    # autoMemoryEnabled: false. Not synced.
 ├── context/                   # background the user writes. Assume true.
-├── decisions/
+├── decisions/                 # the VAULT ledger
 │   ├── decisions.md           # generated ADR index
-│   └── ADR-0001-....md
+│   ├── ADR-0001-....md        # legacy series, frozen at ADR-0064
+│   └── ADR-VAULT-0001-....md
+├── machines/
+│   ├── machines.md            # registry: hostname, agents, home machine per scope
+│   └── cross-machine-actions.md
 ├── projects/
-│   └── <domain>/              # an employer, a client, or `personal`
+│   └── <domain>/              # an employer, a client, or `personal`; a-z only
 │       ├── <domain>.md        # domain index, generated block inside
 │       ├── CLAUDE.md          # one line: @<domain>.md
+│       ├── .claude/           # generated by bbb install. Not synced.
+│       ├── .mcp.json          # generated, when the domain has MCP servers
+│       ├── decisions/         # this scope's ledger
+│       │   ├── <domain>-decisions.md
+│       │   └── ADR-<DOMAIN>-0001-....md
+│       ├── memories/
+│       │   └── <machine-id>/  # one buffer per machine. Never shared.
 │       └── <project>/
 │           ├── <project>.md   # project index, generated block inside
 │           ├── CLAUDE.md      # one line: @<project>.md
-│           └── ...notes
-├── daily/                     # YYYY-MM-DD.md
-└── memories/
-    ├── <machine-id>/          # one buffer per machine. Never shared.
-    └── .lock.json             # held only during distillation
+│           └── ...notes       # no .claude/ or .mcp.json down here
+└── daily/                     # YYYY-MM-DD.md
 ```
+
+The distillation lock is not in the vault: it is a local file,
+`~/.cache/bbb/distill.lock` (ADR-VAULT-0003).
 
 Read `references/conventions.md` before writing any note — frontmatter schema, naming,
 linking, and the append-before-create rule. Read `references/claude-code-config.md`
 before touching `CLAUDE.md`, `AGENTS.md`, or settings. Read
-`references/memory-protocol.md` before touching anything under `memories/`.
+`references/memory-protocol.md` before touching anything under a `memories/` folder.
 
 ## First-time scaffold
 
@@ -181,7 +196,7 @@ before touching `CLAUDE.md`, `AGENTS.md`, or settings. Read
    the user rather than letting them sit.
 5. Copy `assets/claude/settings.json` to `<vault>/.claude/settings.json`, then register
    this machine per Step 3.
-6. Copy `assets/gitignore` to `<vault>/.gitignore`.
+6. If the vault is a git repo, copy `assets/gitignore` to `<vault>/.gitignore`.
 7. Create each initial domain from Step 1 — see **Add a domain** below.
 8. Run `python scripts/build_index.py <vault>`, then `python scripts/check_vault.py
    <vault>`, then `python scripts/verify_setup.py <vault>`, and report all three.
@@ -203,15 +218,21 @@ registered. Do not re-scaffold — everything shared already exists.
 ## Add a domain
 
 ```
-projects/<kebab-case-org>/
-├── <kebab-case-org>.md     # domain index, from assets/templates/domain-index.md
-└── CLAUDE.md               # contains exactly: @<kebab-case-org>.md
+projects/<org>/
+├── <org>.md                # domain index, from assets/templates/domain-index.md
+├── CLAUDE.md               # contains exactly: @<org>.md
+└── decisions/
+    └── <org>-decisions.md  # the scope's ledger index, from decisions-index.md
 ```
 
 A domain is an employer, a client, or `personal` — the org, not the class, because
-`work` does not survive a second job (ADR-0018). Set the index's `up:` to `[[BBB]]`
-and its `domain:` to the folder name, then regenerate: the home note lists domains
-from disk.
+`work` does not survive a second job (ADR-0018). The folder name is lower-case letters
+only (`audacy`, not `audacy-2`): it names the scope and its ADR prefix, and
+`check_vault.py` reports a ledger under any other name. `vault` is reserved. Set the
+index's `up:` to `[[BBB]]` and its `domain:` to the folder name, then regenerate: the
+home note lists domains from disk. Add a fragment at `bbb-launcher/domains/<org>.json`
+and run `bbb install` on each machine to generate the domain's `.claude/`, `.mcp.json`
+and memory buffer.
 
 ## Add a project
 
@@ -254,7 +275,18 @@ or the generator is wrong.
 
 ## Record a decision
 
-`decisions/ADR-NNNN-kebab-title.md`, sequential, from `assets/templates/adr.md`.
+One ledger per scope (ADR-0064), from `assets/templates/adr.md`:
+
+- A domain's decision: `projects/<domain>/decisions/ADR-<DOMAIN>-NNNN-kebab-title.md`,
+  e.g. `ADR-AUDACY-0001-…`. A session writes only to its own scope's ledger.
+- A decision that binds the whole vault, from a vault-root session:
+  `decisions/ADR-VAULT-NNNN-kebab-title.md`.
+- The legacy `ADR-0001`–`ADR-0064` series is frozen: cite it, never add to it.
+
+Take the next number from the ledger's index. Gaps are fine; if two machines take the
+same number, give the later file a letter suffix (`ADR-AUDACY-0012b`), never renumber.
+A scope's notes may cite VAULT ADRs; scopes never cite each other's, and
+`check_vault.py` reports it when they do.
 
 ADRs are append-only. To change a decision, write a new ADR and set `superseded_by` on
 the old one. Do not rewrite an accepted ADR — the ledger's value is that it records what
@@ -262,12 +294,14 @@ was believed at the time, including what turned out to be wrong.
 
 Cross-reference in both directions, because an agent cannot see backlinks:
 
-- In the ADR: `affects: ["[[some-note]]"]`
-- In each affected note: `decisions: [ADR-0004]`
-- Inline `[[ADR-0004-...]]` in a body **only** where the prose invokes the decision.
-  Frontmatter carries the relationship; prose carries the argument.
+- In each affected note: `decisions: [ADR-AUDACY-0004-full-stem]`. Prefer the full
+  stem; a bare ID resolves only while exactly one file carries it.
+- In the ADR, `affects:` is **generated** from those `decisions:` fields by
+  `build_index.py` (ADR-0016). Never hand-write it; the next run overwrites it.
+- Inline `[[ADR-AUDACY-0004-...]]` in a body **only** where the prose invokes the
+  decision. Frontmatter carries the relationship; prose carries the argument.
 
-`check_vault.py` reconciles the directions and reports asymmetry.
+`check_vault.py` reports any asymmetry left after regeneration.
 
 ## Regenerate indexes
 
@@ -323,10 +357,12 @@ generator and the drift became impossible rather than merely visible.
 python scripts/check_vault.py <vault>
 ```
 
-Reports notes missing frontmatter, summaries, or `up:` links; ADR cross-reference
-asymmetry; duplicate basenames that break Obsidian's vault-global link resolution;
-broken links; index drift; ADR numbering gaps; sync-conflict files; and stale memory
-locks.
+Reports sync-conflict files; notes missing frontmatter, summaries, or `up:` links;
+ADR cross-reference asymmetry and ambiguous bare-ID citations; duplicate basenames that
+break Obsidian's vault-global link resolution; broken links; domain/project frontmatter
+that disagrees with the path; duplicate or misplaced ADR IDs (gaps are fine); scope
+ledgers under a folder that cannot name a scope; a scope's note citing another scope's
+ADR; index drift; and a stale local distillation lock.
 
 Run after any batch of edits, and whenever the user says the vault feels messy.
 
@@ -340,15 +376,19 @@ to a convention still in flux breaks every time the convention moves.
 
 - `references/conventions.md` — frontmatter schema, naming, linking, append-before-create
 - `references/claude-code-config.md` — instruction loading, settings, per-machine config
-- `references/memory-protocol.md` — memory buffers, the lock, distillation
+- `references/memory-protocol.md` — per-scope buffers, the seed, the local lock
 - `assets/` — files to copy into the vault
 - `scripts/verify_setup.py` — is the vault here and is this machine wired to it
 - `scripts/build_index.py` — regenerates every derived thing
 - `scripts/check_vault.py` — fast structural check, run constantly
 - `scripts/health_report.py` — slow semantic check, run monthly
-- `scripts/memlock.py` — the distillation lock
-- `scripts/test_frontmatter.py`, `scripts/test_build_index.py` — the generators' test
-  suites; plain python, no dependencies. Run both after changing any script, and once
-  on any new machine to prove the environment: the frontmatter tests pin the parser to
-  what Obsidian's Properties UI actually writes (block-style lists), which is the bug
-  class that silently emptied ADR back-references before it was caught.
+- `scripts/memlock.py` — the local distillation lock
+- `scripts/adr_ids.py` — ADR ID parsing and the per-scope ledgers, shared by the others
+- `scripts/test_frontmatter.py`, `scripts/test_build_index.py` — this skill's test
+  suites (the second also covers `check_vault`, `verify_setup` and `memlock`); plain
+  python, no dependencies. Run both after changing any script, along with
+  `bbb-launcher/test_bbb.py` and `twss/test_twss.py` / `twss/test_install.py` in the
+  bbb-skills repo, and once on any new machine to prove the environment: the
+  frontmatter tests pin the parser to what Obsidian's Properties UI actually writes
+  (block-style lists), which is the bug class that silently emptied ADR
+  back-references before it was caught.

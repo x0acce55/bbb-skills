@@ -34,6 +34,6 @@ Work is partitioned by domain — an employer, a client, or personal.
 
 ## Memories
 
-`memories/<machine-id>/` holds each machine's agent-written working notes. They are
-volatile. Anything durable gets promoted into context, decisions, or daily by the
-`bbb-memory-distill` skill.
+Each domain's `memories/<machine-id>/` holds that machine's agent-written working
+notes for that scope. They are volatile. Anything durable gets promoted into project
+notes, the scope's decisions, or daily by the `bbb-memory-distill` skill.

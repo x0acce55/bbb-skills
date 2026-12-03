@@ -181,10 +181,12 @@ The generated block is a function of the folder's frontmatter. Do not hand-edit 
 it's wrong, the frontmatter or the generator is wrong. Hand-editing it reintroduces
 exactly the drift the generated block exists to prevent.
 
-`decisions/decisions.md` is generated the same way, indexing the ADRs by number, status,
-and what they affect.
+`decisions/decisions.md` (the VAULT ledger) and each `projects/<domain>/decisions/
+<domain>-decisions.md` are generated the same way, indexing that ledger's ADRs by
+number, status, and what they affect.
 
-The folder-note convention has one exemption: `memories/<machine-id>/` uses `MEMORY.md`,
+The folder-note convention has one exemption: `projects/<domain>/memories/<machine-id>/`
+uses `MEMORY.md`,
 because Claude Code names that file itself. Don't fight the tool for the sake of a
 convention.
 
@@ -196,8 +198,9 @@ one project, it belongs in that project's index note, not here. Keep the total s
 everything root `CLAUDE.md` imports is loaded at the start of every session and is paid
 for every time.
 
-**`memories/<machine-id>/`** — written by Claude Code, not by the user, and scoped to
-one machine so that no two machines ever write the same file. Observed, inferred, and
+**`projects/<domain>/memories/<machine-id>/`** — written by agents, not by the user,
+and scoped to one domain and one machine so that no two machines ever write the same
+file and no scope reads another's working notes. The vault root has none. Observed, inferred, and
 possibly wrong. The distinction from `context/` is *authorship and reliability*: context
 is asserted by the user and treated as true; memories are noticed by an agent and
 treated as evidence. If you cannot tell which of the two a fact belongs in, ask who

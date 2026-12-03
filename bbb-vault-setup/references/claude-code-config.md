@@ -54,12 +54,15 @@ will help.
 ## Auto memory into the vault
 
 By default Claude Code writes its own memory to `~/.claude/projects/<project>/memory/`,
-machine-local and outside the vault. Redirect it with `autoMemoryDirectory` in
-`.claude/settings.local.json`, pointed at this machine's own buffer:
+machine-local and outside the vault. Memory here is per scope and per machine
+(ADR-VAULT-0001): `bbb install` sets `autoMemoryDirectory` in each **domain's**
+`.claude/settings.local.json`, pointed at that scope's buffer for this machine, and
+turns root memory off (`autoMemoryEnabled: false` in the root `settings.local.json`):
 
 ```json
 {
-  "autoMemoryDirectory": "C:\\Users\\Admin\\Obsidian\\big-beautiful-brain\\BBB\\memories\\desktop-win"
+  "autoMemoryEnabled": true,
+  "autoMemoryDirectory": "C:\\Users\\Admin\\Obsidian\\big-beautiful-brain\\BBB\\projects\\audacy\\memories\\desktop-win"
 }
 ```
 
@@ -67,11 +70,13 @@ Backslashes are doubled because this is JSON, where a single backslash escapes t
 character. The value must be an absolute path or start with `~/`.
 
 Two things about that placement are load-bearing. The vault syncs, so each machine
-writes only its own `memories/<machine-id>/` subdirectory — two machines sharing one
-memory directory would conflict on `MEMORY.md` (see `references/memory-protocol.md`).
-And the key must sit in `settings.local.json`, not the checked-in project
-`settings.json`: it differs per machine, and Claude Code ignores `autoMemoryDirectory`
-in checked-in project settings for security — put it there and it configures nothing.
+writes only its own `projects/<domain>/memories/<machine-id>/` folder — two machines
+sharing one memory directory would conflict on `MEMORY.md`, and two scopes sharing one
+would leak one employer's notes into another's sessions (see
+`references/memory-protocol.md`). And the key must sit in `settings.local.json`, not
+the project `settings.json`: it differs per machine, and Claude Code ignores
+`autoMemoryDirectory` in project settings for security — put it there and it
+configures nothing.
 
 What this gets you: Claude writes `MEMORY.md` plus one topic file per memory, into the
 vault, as plain markdown that Obsidian will index and that the user can read and edit.
@@ -109,29 +114,21 @@ propagates through it — every machine gets this file from the setup skill, whi
 the published bbb-skills repo (ADR-0013's Open item, since closed) is the actual
 distribution mechanism for shared config. Under git, the file syncs normally.
 
-**`.claude/settings.local.json`** — this machine only, never synced. Holds
-`autoMemoryDirectory` and the `env` block:
+**`.claude/settings.local.json`** — this machine only, never synced. At the root it
+holds `autoMemoryEnabled: false`; in each domain, `autoMemoryEnabled: true` and that
+scope's `autoMemoryDirectory`. `bbb install` writes both.
 
-```json
-{
-  "autoMemoryDirectory": "<vault>/memories/<machine-id>",
-  "env": {
-    "BBB_VAULT_ROOT": "<vault>",
-    "BBB_MACHINE_ID": "<machine-id>",
-    "BBB_VAULT_ID": "<vault-id>",
-    "BBB_SETUP_SKILL": "bbb-vault-setup",
-    "BBB_SETUP_SOURCE": "github-bbb-agent:x0acce55/bbb-skills.git"
-  }
-}
-```
+**Identity is not in settings.** The machine and vault come from the seed file,
+`~/.config/bbb/env` (or `$XDG_CONFIG_HOME/bbb/env`, or `$BBB_SEED_FILE`):
+`BBB_VAULT_ROOT`, `BBB_MACHINE_ID`, `BBB_VAULT_ID`, optionally `BBB_SETUP_SKILL` and
+`BBB_SETUP_SOURCE`. Every agent can read that file, not only Claude Code. The `bbb`
+launcher exports its keys into the session, so `$BBB_VAULT_ROOT` and
+`$BBB_MACHINE_ID` are set for any command an agent runs. An `env` block in the root
+`settings.local.json` is legacy: the launcher lets it fill only `BBB_*` keys the seed
+leaves unset, and `bbb install` names any it finds so you can remove them.
 
-`env` values are exported into the session, so `$BBB_VAULT_ROOT` is available to any
-command an agent runs. That is what lets the vault be located from any working
-directory, and what `verify_setup.py` reads first.
-
-Keep these to string values in `env` and documented settings keys. Invented top-level
-keys are not part of the settings schema and may surface as validation errors in
-`claude doctor`, so metadata belongs in `env` where it is both valid and useful.
+Keep to documented settings keys. Invented top-level keys are not part of the settings
+schema and may surface as validation errors in `claude doctor`.
 
 **What does not go in settings:** instructions. "Use the bbb-vault-setup skill" is
 behavioural guidance and belongs in `AGENTS.md`, which is the file an agent actually
