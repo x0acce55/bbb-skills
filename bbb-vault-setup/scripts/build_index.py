@@ -10,6 +10,17 @@ The home note is always BBB.md (ADR-0015) and lists the domains. Each domain
 index lists its projects and any loose notes at domain level. Each project
 index lists the project's notes.
 
+Decisions live in one ledger per scope (see adr_ids.py): root decisions/
+(indexed by decisions.md) and projects/<domain>/decisions/ (indexed by
+<domain>-decisions.md). Generated ADR links always use the full filename stem,
+because a bare ID is not unique (there are two ADR-0049 files). A domain's
+decisions/ and memories/ folders are not projects. machines/ at the root is
+indexed by machines.md.
+
+Files are written with explicit line endings, never the platform default: a
+file keeps the endings it already has (LF unless it was written on Windows), so
+a run on one OS does not rewrite every index the next time the other OS runs it.
+
 Usage:
     python build_index.py <vault-root>
     python build_index.py <vault-root> --project <domain>/<name>
@@ -18,11 +29,13 @@ Usage:
 """
 
 import argparse
-import re
 import sys
 from collections import defaultdict
 from datetime import date
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from adr_ids import Ledger, clean_ref, is_adr_stem, ledger_folders  # noqa: E402
 
 START = "<!-- INDEX:START -->"
 END = "<!-- INDEX:END -->"
@@ -31,6 +44,37 @@ SKIP_NAMES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "MEMORY.md"}
 # Sync clients leave these behind. They are not notes and must never be indexed --
 # indexing one would link the vault to a file the user is about to delete.
 CONFLICT_PATTERNS = ("conflicted copy", ".sync-conflict-", "conflicted-copy")
+# Folders under a domain that are not projects: the scope's ADR ledger and the
+# per-scope memory buffers (projects/<domain>/memories/<machine-id>/).
+NON_PROJECT_DIRS = {"decisions", "memories"}
+# Never notes, at any depth.
+EXEMPT_DIRS = {"memories"}
+MACHINES_DIR = "machines"
+
+
+def write_lf(path: Path, text: str):
+    """Write `text` (LF in memory) keeping the file's existing line endings.
+
+    Never the platform default: Path.write_text on Windows turns every LF into
+    CRLF, so a Windows run would rewrite every index and a Mac run would rewrite
+    them back. A file that is already CRLF (written on Windows) stays CRLF, so
+    regenerating its frontmatter does not rewrite every byte of its body --
+    which for an accepted ADR would be a body rewrite in all but name.
+    New content defaults to LF.
+    """
+    newline = "\n"
+    try:
+        if b"\r\n" in path.read_bytes():
+            newline = "\r\n"
+    except FileNotFoundError:
+        pass
+    with open(path, "w", encoding="utf-8", newline=newline) as fh:
+        fh.write(text)
+
+
+def is_exempt(rel: Path) -> bool:
+    """Dot-files, dot-folders and memories/ (at any depth) are never notes."""
+    return any(part.startswith(".") or part in EXEMPT_DIRS for part in rel.parts)
 
 
 def parse_frontmatter(text):
@@ -109,7 +153,8 @@ def collect_notes(folder: Path, index_name: str):
     """Every .md directly in the folder except the index note and tool files."""
     notes = []
     for path in sorted(folder.glob("*.md")):
-        if path.name in SKIP_NAMES or path.stem == index_name or is_conflict(path):
+        if (path.name in SKIP_NAMES or path.stem == index_name or is_conflict(path)
+                or path.name.startswith(".")):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         notes.append((path, parse_frontmatter(text)))
@@ -120,31 +165,53 @@ def escape_cell(value: str) -> str:
     return value.replace("|", "\\|").replace("\n", " ").strip()
 
 
-def note_rows(notes):
+def as_list(value):
+    if not value:
+        return []
+    return [value] if isinstance(value, str) else list(value)
+
+
+def render_decision(ref: str, ledger) -> str:
+    """One `decisions:` entry as a link to the ADR's full stem.
+
+    A bare [[ADR-0049]] resolves to no file in Obsidian (files are named
+    ADR-0049-<slug>.md), and with two ADR-0049s it could not resolve anyway.
+    """
+    ref = clean_ref(ref)
+    if ledger is None:
+        return f"[[{ref}]]"
+    stem, why = ledger.resolve(ref)
+    if stem:
+        return f"[[{stem}]]"
+    if why == "not-adr":
+        return f"[[{ref}]]"
+    return f"{ref} ({why})"
+
+
+def note_rows(notes, ledger=None):
     rows = ["| Note | Summary | Status | Decisions |", "| --- | --- | --- | --- |"]
     for path, fm in notes:
         summary = escape_cell(fm.get("summary", "") or "") or "**missing summary**"
         status = escape_cell(fm.get("status", "") or "—")
-        decisions = fm.get("decisions", [])
-        if isinstance(decisions, str):
-            decisions = [decisions] if decisions else []
-        dec = ", ".join(f"[[{d}]]" for d in decisions) if decisions else "—"
+        decisions = [d for d in as_list(fm.get("decisions")) if d.strip()]
+        dec = ", ".join(render_decision(d, ledger) for d in decisions) if decisions else "—"
         rows.append(f"| [[{path.stem}]] | {summary} | {status} | {dec} |")
     return rows
 
 
-def build_table(notes):
+def build_table(notes, ledger=None):
     if not notes:
         return "_No notes in this folder yet._"
-    return "\n".join(note_rows(notes))
+    return "\n".join(note_rows(notes, ledger))
 
 
 def project_folders(domain: Path):
     return sorted(p for p in domain.iterdir()
-                  if p.is_dir() and not p.name.startswith(".") and not is_conflict(p))
+                  if p.is_dir() and not p.name.startswith(".") and not is_conflict(p)
+                  and p.name not in NON_PROJECT_DIRS)
 
 
-def build_domain_block(domain: Path):
+def build_domain_block(domain: Path, ledger=None):
     """Projects table plus loose-notes table for one domain folder."""
     parts = []
     proj_rows = ["| Project | Summary | Status |", "| --- | --- | --- |"]
@@ -164,9 +231,14 @@ def build_domain_block(domain: Path):
     if found:
         parts.append("### Projects\n\n" + "\n".join(proj_rows))
 
+    ledger_index = domain / "decisions" / f"{domain.name}-decisions.md"
+    if ledger_index.exists():
+        n = sum(1 for p in (domain / "decisions").glob("ADR-*.md") if is_adr_stem(p.stem))
+        parts.append(f"### Decisions\n\n- [[{domain.name}-decisions]] ({n} ADRs)")
+
     loose = collect_notes(domain, domain.name)
     if loose:
-        parts.append("### Notes\n\n" + "\n".join(note_rows(loose)))
+        parts.append("### Notes\n\n" + "\n".join(note_rows(loose, ledger)))
 
     if not parts:
         return "_No projects in this domain yet._"
@@ -180,12 +252,9 @@ def build_adr_table(adrs):
     for path, fm in adrs:
         summary = escape_cell(fm.get("summary", "") or "") or "**missing summary**"
         status = escape_cell(fm.get("status", "") or "—")
-        affects = fm.get("affects", [])
-        if isinstance(affects, str):
-            affects = [affects] if affects else []
         cleaned = []
-        for a in affects:
-            stem = a.strip().strip("[]").split("|")[0].split("/")[-1]
+        for a in as_list(fm.get("affects")):
+            stem = clean_ref(a)
             if stem:
                 cleaned.append(f"[[{stem}]]")
         rows.append(
@@ -195,50 +264,65 @@ def build_adr_table(adrs):
     return "\n".join(rows)
 
 
-def sync_adr_refs(vault: Path, check_only: bool):
+def collect_claims(vault: Path, ledger):
+    """Read every note's `decisions:` field.
+
+    Returns (claimed, unresolved):
+      claimed     ADR stem -> set of note stems that declare it
+      unresolved  [(note rel path, ref, reason)] -- reason is 'ambiguous'
+                  (a bare ID carried by several ADRs) or 'missing'
+
+    An entry may be a bare ID (ADR-0058, ADR-AUDACY-0003) or a full stem
+    (ADR-0049-prove-resolved-identity-and-own-scope). A bare ID that more than
+    one ADR carries is never guessed at: it claims nothing.
+    """
+    claimed = defaultdict(set)
+    unresolved = []
+    for path in sorted(vault.rglob("*.md")):
+        rel = path.relative_to(vault)
+        if is_exempt(rel) or path.name in SKIP_NAMES or is_conflict(path):
+            continue
+        if is_adr_stem(path.stem):
+            continue
+        fm = parse_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
+        for d in as_list(fm.get("decisions")):
+            d = d.strip()
+            if not d:
+                continue
+            stem, why = ledger.resolve(d)
+            if stem:
+                claimed[stem].add(path.stem)
+            elif why in ("ambiguous", "missing"):
+                unresolved.append((rel, clean_ref(d), why))
+    return claimed, unresolved
+
+
+def sync_adr_refs(vault: Path, check_only: bool, ledger=None):
     """Rebuild every ADR's `affects:` from the `decisions:` fields of the notes.
 
     Notes are authoritative (ADR-0016). Only the frontmatter is touched; the
-    ADR's body -- the argument -- is never written.
+    ADR's body -- the argument -- is never written. Every ledger is covered;
+    a root ADR's `affects:` may list notes in any scope.
 
     The replacement is block-aware: if Obsidian rewrote `affects:` into block
     style, the indented `- ...` continuation lines are consumed along with the
     key line. Replacing only the key line would orphan the items below it and
     corrupt the frontmatter.
     """
-    decisions_dir = vault / "decisions"
-    if not decisions_dir.is_dir():
+    if not ledger_folders(vault):
         return "clean", "adr-refs: no decisions/ directory"
-
-    # note stem -> the ADR ids it declares
-    claimed = defaultdict(set)
-    for path in sorted(vault.rglob("*.md")):
-        rel = path.relative_to(vault)
-        if any(part in {"memories", ".claude", ".obsidian", ".git"} for part in rel.parts):
-            continue
-        if path.name in SKIP_NAMES or is_conflict(path):
-            continue
-        if re.match(r"ADR-\d{4}", path.stem):
-            continue
-        fm = parse_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
-        for d in fm.get("decisions", []) or []:
-            d = d.strip()
-            if d:
-                claimed[d].add(path.stem)
+    ledger = ledger or Ledger(vault)
+    claimed, _unresolved = collect_claims(vault, ledger)
 
     changed, missing = [], []
-    for path in sorted(decisions_dir.glob("ADR-*.md")):
-        adr = re.match(r"(ADR-\d{4})", path.stem).group(1)
-        want = sorted(claimed.get(adr, set()))
+    for adr_stem in ledger.stems():
+        path = ledger.by_stem[adr_stem][0]
+        want = sorted(claimed.get(adr_stem, set()))
         rendered = "[" + ", ".join(f'"[[{s}]]"' for s in want) + "]"
 
         text = path.read_text(encoding="utf-8", errors="replace")
-        current = parse_frontmatter(text).get("affects", [])
-        if isinstance(current, str):
-            current = [current] if current else []
-        current_stems = sorted(
-            {c.strip().strip("[]").split("|")[0].split("/")[-1] for c in current if c.strip()}
-        )
+        current = as_list(parse_frontmatter(text).get("affects"))
+        current_stems = sorted({clean_ref(c) for c in current if c.strip()})
         if current_stems == want:
             continue
 
@@ -267,7 +351,7 @@ def sync_adr_refs(vault: Path, check_only: bool):
 
         changed.append(path.name)
         if not check_only:
-            path.write_text("\n".join(lines) + tail, encoding="utf-8")
+            write_lf(path, "\n".join(lines) + tail)
 
     if missing:
         return "error", f"adr-refs: no affects: field in {', '.join(missing)}"
@@ -276,6 +360,25 @@ def sync_adr_refs(vault: Path, check_only: bool):
     if check_only:
         return "drift", f"adr-refs: {len(changed)} ADR(s) out of date"
     return "written", f"adr-refs: rebuilt {len(changed)} ADR back-reference(s)"
+
+
+def citation_report(vault: Path, ledger):
+    """Warn about `decisions:` entries that claim nothing (ambiguous or missing).
+
+    A warning, not a failure: the generator did its job by refusing to guess.
+    check_vault.py counts these as problems.
+    """
+    if not ledger_folders(vault):
+        return "clean", "adr-cites: no decisions/ directory"
+    _claimed, unresolved = collect_claims(vault, ledger)
+    if not unresolved:
+        return "clean", "adr-cites: every decisions: entry resolves to one ADR"
+    amb = sum(1 for u in unresolved if u[2] == "ambiguous")
+    miss = len(unresolved) - amb
+    detail = "; ".join(f"{rel}: {ref} ({why})" for rel, ref, why in unresolved[:5])
+    more = f"; +{len(unresolved) - 5} more" if len(unresolved) > 5 else ""
+    return "warn", (f"adr-cites: {amb} ambiguous, {miss} missing decisions: entr(ies) "
+                    f"claim nothing -- cite the full stem ({detail}{more})")
 
 
 def splice(text: str, generated: str):
@@ -317,20 +420,21 @@ def regen(index_path: Path, generated: str, label: str, count_msg: str, check_on
     new_text = bump_updated(new_text)
     if check_only:
         return "drift", f"{label}: out of date ({count_msg})"
-    index_path.write_text(new_text, encoding="utf-8")
+    write_lf(index_path, new_text)
     return "written", f"{label}: rebuilt ({count_msg})"
 
 
-def process_project(folder: Path, check_only: bool, label: str = None):
+def process_project(folder: Path, check_only: bool, label: str = None, ledger=None):
     label = label or folder.name
     index_path = folder / f"{folder.name}.md"
     if not index_path.exists():
         return "missing", f"{label}: no index note at {folder.name}.md"
     notes = collect_notes(folder, folder.name)
-    return regen(index_path, build_table(notes), label, f"{len(notes)} notes", check_only)
+    return regen(index_path, build_table(notes, ledger), label, f"{len(notes)} notes",
+                 check_only)
 
 
-def process_domain(domain: Path, check_only: bool):
+def process_domain(domain: Path, check_only: bool, ledger=None):
     index_path = domain / f"{domain.name}.md"
     if not index_path.exists():
         return "missing", f"{domain.name}: no domain index note at {domain.name}.md"
@@ -338,25 +442,53 @@ def process_domain(domain: Path, check_only: bool):
     n_loose = len(collect_notes(domain, domain.name))
     return regen(
         index_path,
-        build_domain_block(domain),
+        build_domain_block(domain, ledger),
         domain.name,
         f"{n_proj} projects, {n_loose} loose notes",
         check_only,
     )
 
 
-def process_decisions(vault: Path, check_only: bool):
-    folder = vault / "decisions"
-    if not folder.is_dir():
-        return "clean", "decisions: no decisions/ directory"
-    index_path = folder / "decisions.md"
+def process_ledger(vault: Path, folder: Path, index_stem: str, check_only: bool):
+    """Regenerate one ledger's index: decisions/decisions.md or
+    projects/<domain>/decisions/<domain>-decisions.md."""
+    rel = folder.relative_to(vault).as_posix()
+    label = "decisions" if rel == "decisions" else rel
+    index_path = folder / f"{index_stem}.md"
     if not index_path.exists():
-        return "missing", "decisions: no index note at decisions.md"
+        return "missing", f"{label}: no index note at {index_stem}.md"
     adrs = []
     for path in sorted(folder.glob("ADR-*.md")):
+        if path.name.startswith(".") or not is_adr_stem(path.stem) or is_conflict(path):
+            continue
         text = path.read_text(encoding="utf-8", errors="replace")
         adrs.append((path, parse_frontmatter(text)))
-    return regen(index_path, build_adr_table(adrs), "decisions", f"{len(adrs)} ADRs", check_only)
+    return regen(index_path, build_adr_table(adrs), label, f"{len(adrs)} ADRs", check_only)
+
+
+def process_decisions(vault: Path, check_only: bool, domain: str = None):
+    """Every ledger, or only the named domain's ledger."""
+    out = []
+    for folder, _scope, index_stem in ledger_folders(vault):
+        if domain is not None and folder.parent.name != domain:
+            continue
+        out.append((index_stem, process_ledger(vault, folder, index_stem, check_only)))
+    if not out and domain is None:
+        out.append(("decisions", ("clean", "decisions: no decisions/ directory")))
+    return out
+
+
+def process_machines(vault: Path, check_only: bool, ledger=None):
+    """machines/ holds the machine registry and the cross-machine action queue."""
+    folder = vault / MACHINES_DIR
+    if not folder.is_dir():
+        return "clean", "machines: no machines/ directory"
+    index_path = folder / f"{MACHINES_DIR}.md"
+    if not index_path.exists():
+        return "missing", f"machines: no index note at {MACHINES_DIR}.md"
+    notes = collect_notes(folder, MACHINES_DIR)
+    return regen(index_path, build_table(notes, ledger), "machines", f"{len(notes)} notes",
+                 check_only)
 
 
 def process_home(vault: Path, check_only: bool):
@@ -389,6 +521,11 @@ def process_home(vault: Path, check_only: bool):
             found += 1
     if (vault / "daily" / "daily.md").exists():
         rows.append("| [[daily]] | Dated capture, newest first. | — |")
+    machines = vault / MACHINES_DIR / f"{MACHINES_DIR}.md"
+    if machines.exists():
+        fm = parse_frontmatter(machines.read_text(encoding="utf-8", errors="replace"))
+        summary = escape_cell(fm.get("summary", "") or "") or "**missing summary**"
+        rows.append(f"| [[{MACHINES_DIR}]] | {summary} | — |")
 
     generated = "\n".join(rows) if found or len(rows) > 2 else "_No domains yet._"
     return regen(home, generated, "home", f"{found} domains", check_only)
@@ -405,7 +542,7 @@ def process_daily(vault: Path, check_only: bool):
 
     entries = []
     for path in sorted(folder.glob("*.md"), reverse=True):
-        if path.stem == "daily" or is_conflict(path):
+        if path.stem == "daily" or is_conflict(path) or path.name.startswith("."):
             continue
         fm = parse_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
         machine = escape_cell(fm.get("machine", "") or "—")
@@ -430,7 +567,7 @@ def resolve_target(projects: Path, spec: str):
         return projects / spec, None, None
     matches = [
         p for d in projects.iterdir() if d.is_dir()
-        for p in d.iterdir() if p.is_dir() and p.name == spec
+        for p in d.iterdir() if p.is_dir() and p.name == spec and p.name not in NON_PROJECT_DIRS
     ]
     if len(matches) == 1:
         return None, matches[0], None
@@ -448,6 +585,7 @@ def main():
     args = ap.parse_args()
 
     projects = args.vault / "projects"
+    ledger = Ledger(args.vault)
 
     if args.project:
         if not projects.is_dir():
@@ -460,23 +598,31 @@ def main():
         results = []
         if domain is not None:
             for p in project_folders(domain):
-                results.append((p.name, process_project(p, args.check, f"{domain.name}/{p.name}")))
-            results.append((domain.name, process_domain(domain, args.check)))
+                results.append((p.name, process_project(p, args.check,
+                                                        f"{domain.name}/{p.name}", ledger)))
+            results.append((domain.name, process_domain(domain, args.check, ledger)))
+            results.extend(process_decisions(args.vault, args.check, domain.name))
         else:
             results.append((folder.name, process_project(folder, args.check,
-                                                         f"{folder.parent.name}/{folder.name}")))
-            results.append((folder.parent.name, process_domain(folder.parent, args.check)))
+                                                         f"{folder.parent.name}/{folder.name}",
+                                                         ledger)))
+            results.append((folder.parent.name, process_domain(folder.parent, args.check,
+                                                               ledger)))
     else:
-        results = [("adr-refs", sync_adr_refs(args.vault, args.check))]
+        # affects: first, so the ledger indexes below render the rebuilt values.
+        results = [("adr-refs", sync_adr_refs(args.vault, args.check, ledger)),
+                   ("adr-cites", citation_report(args.vault, ledger))]
         if projects.is_dir():
             for domain in sorted(p for p in projects.iterdir()
-                             if p.is_dir() and not p.name.startswith(".")):
+                                 if p.is_dir() and not p.name.startswith(".")):
                 for p in project_folders(domain):
                     results.append(
-                        (p.name, process_project(p, args.check, f"{domain.name}/{p.name}"))
+                        (p.name, process_project(p, args.check, f"{domain.name}/{p.name}",
+                                                 ledger))
                     )
-                results.append((domain.name, process_domain(domain, args.check)))
-        results.append(("decisions", process_decisions(args.vault, args.check)))
+                results.append((domain.name, process_domain(domain, args.check, ledger)))
+        results.extend(process_decisions(args.vault, args.check))
+        results.append(("machines", process_machines(args.vault, args.check, ledger)))
         results.append(("daily", process_daily(args.vault, args.check)))
         results.append(("home", process_home(args.vault, args.check)))
 
@@ -488,6 +634,7 @@ def main():
             "drift": " DRIFT",
             "missing": "  !!  ",
             "error": "  !!  ",
+            "warn": " warn ",
         }[state]
         print(f"{prefix}  {message}")
         if state in ("drift", "missing", "error"):
