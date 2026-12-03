@@ -120,10 +120,59 @@ abs_rule_prefix() {
   printf '%s' "$out"
 }
 
+registered_machine_ids() {
+  # $1 = machines/machines.md. Machine ids registered in it, one per line,
+  # sorted. Same rule as verify_setup.registry_hostnames and bbb.py
+  # registered_machine_ids: a one-token '## <id>' heading whose block has a
+  # '- Hostname:' line. An id that is not plain [A-Za-z0-9._-] is skipped: it
+  # could not form a safe Edit() rule.
+  [ -f "$1" ] || return 0
+  awk '
+    { sub(/\r$/, "") }
+    /^##[ \t]+[^ \t]+[ \t]*$/ { cur = $2; gsub(/`/, "", cur); next }
+    /^#/ { cur = ""; next }
+    cur != "" && tolower($0) ~ /^[ \t]*[-*][ \t]*hostname:/ { print cur; cur = "" }
+  ' "$1" | grep -E '^[A-Za-z0-9][A-Za-z0-9._-]*$' | LC_ALL=C sort -u
+}
+
+cross_scope_rules() {
+  # $1 = vault root, $2 = rule prefix, $3 = domain, $4 = this machine's id.
+  # Prints {"deny": [...], "ask": [...]}: what a domain session may not edit
+  # outside its own scope (rec C). Identical to bbb.py cross_scope_rules.
+  #   deny: every other domain folder, root memories/ and root decisions/
+  #         (the VAULT ledger is root-session only), and this domain's memory
+  #         folder for every OTHER machine registered in machines/machines.md;
+  #   ask:  machines/ and context/ (a scope session clears its own queue
+  #         entries and proposes context changes, with the user's yes).
+  # Edit() rules bind every file-edit tool, not Bash; see README.
+  csr_v="$1" csr_vp="$2" csr_d="$3" csr_m="$4"
+  csr_others=""
+  for csr_od in "$csr_v"/projects/*/; do
+    [ -d "$csr_od" ] || continue
+    csr_on="$(basename "$csr_od")"
+    [ "$csr_on" = "$csr_d" ] || csr_others="$csr_others$csr_on
+"
+  done
+  csr_ids="$(registered_machine_ids "$csr_v/machines/machines.md")"
+  jq -n --arg vp "$csr_vp" --arg d "$csr_d" --arg m "$csr_m" \
+        --arg others "$csr_others" --arg ids "$csr_ids" '
+    def lines: split("\n") | map(select(length > 0));
+    {
+      deny: (
+        ($others | lines | map("Edit(\($vp)/projects/\(.)/**)"))
+        + ["Edit(\($vp)/memories/**)", "Edit(\($vp)/decisions/**)"]
+        + ($ids | lines | map(select(. != $m))
+                        | map("Edit(\($vp)/projects/\($d)/memories/\(.)/**)"))
+      ) | unique,
+      ask: ["Edit(\($vp)/machines/**)", "Edit(\($vp)/context/**)"] | unique
+    }'
+}
+
 gen_domain_config() {
   # $1 = vault root, $2 = machine id, $3 = domain name, $4 = interpreter, $5 = dry_run
   v="$1" m="$2" d="$3" py="$4" dry="$5"
   vp="$(abs_rule_prefix "$v")" || die "cannot form a Claude Code absolute rule for $v (UNC, relative, drive-relative or / path)"
+  cross="$(cross_scope_rules "$v" "$vp" "$d" "$m")" || die "cannot compute cross-scope rules for $d"
   ddir="$v/projects/$d"
   frag="$LAUNCHER_DIR/domains/$d.json"
   [ -f "$frag" ] || frag=/dev/null
@@ -136,8 +185,9 @@ gen_domain_config() {
   # settings (hooks), plus tier guardrails (denies, sandbox). Per-scope
   # autoMemoryDirectory is placed in settings.local.json (per-machine file,
   # respected by Claude Code's security contract).
-  jq -n --arg v "$v" --arg vp "$vp" --arg d "$d" --arg py "$py" '
-    def gov: ["decisions/**", "context/**", ".claude/**",
+  jq -n --arg v "$v" --arg vp "$vp" --arg d "$d" --arg py "$py" --argjson cross "$cross" '
+    # context/ is not here: it is an ask (cross_scope_rules), not a deny.
+    def gov: ["decisions/**", ".claude/**",
               "AGENTS.md", "CLAUDE.md", "BBB.md"];
     {
       autoMemoryEnabled: true,
@@ -149,7 +199,9 @@ gen_domain_config() {
           (gov | map("Edit(\($vp)/\(.))"))
           + ["Edit(\($vp)/projects/\($d)/.claude/**)"]
           + ["Read(**/.env)", "Read(**/*.pem)", "Read(**/*.key)"]
+          + $cross.deny
         ),
+        ask: $cross.ask,
         # Exact path for the twss proposal queue (ADR-0043).
         allow: ["Edit(\($vp)/projects/\($d)/.twss-queue.txt)"]
       },
@@ -178,6 +230,7 @@ gen_domain_config() {
     ($base * $frag)
     | .permissions.allow = ((($base.permissions.allow // []) + ($frag.permissions.allow // [])) | clean_allow | unique)
     | .permissions.deny  = ((($base.permissions.deny  // []) + ($frag.permissions.deny  // [])) | unique)
+    | .permissions.ask   = ((($base.permissions.ask   // []) + ($frag.permissions.ask   // [])) | unique)
   ' "$base_tmp" "$frag" > "$settings_tmp"
   rm -f "$base_tmp"
 

@@ -86,7 +86,8 @@ repo. It:
    (with per-scope `autoMemoryDirectory` pointing to
    `<vault>/projects/<domain>/memories/<machine-id>` and `autoMemoryEnabled: true`),
    `.mcp.json` where the fragment declares servers, and domain-scoped skills under
-   `projects/<domain>/.claude/skills/`,
+   `projects/<domain>/.claude/skills/`. The domain `settings.json` carries the
+   cross-scope rules described under **What a domain session may edit** below,
 3. updates the vault root's `.claude/settings.json` (universal credential read-denies
    per ADR-0020 and `autoMemoryEnabled: false`) and `.claude/settings.local.json`
    (`autoMemoryEnabled: false`, removing root `autoMemoryDirectory` and deprecated
@@ -105,6 +106,30 @@ first — parsed line by line, never sourced or eval'd, `BBB_*` keys only — an
 let the root `.claude/settings.local.json` `env` fill only `BBB_*` keys the seed
 leaves unset; where the two disagree the seed wins, with a warning.
 `verify_setup.py` resolves the seed path the same way.
+
+## What a domain session may edit
+
+`bbb install` writes these rules into each `projects/<d>/.claude/settings.json`.
+`bbb` and `bbb.py` produce identical rules, using the Windows `//c/...` form on a
+drive path. The root and admin settings get none of them.
+
+| Rule | Paths |
+| --- | --- |
+| `deny` | `AGENTS.md`, `CLAUDE.md`, `BBB.md`, root `.claude/**` and this domain's `.claude/**` |
+| `deny` | every other domain folder, `projects/<other>/**` |
+| `deny` | root `memories/**` and root `decisions/**` (the VAULT ledger is root-session only; the domain's own `projects/<d>/decisions/` stays editable, ADR-0064) |
+| `deny` | `projects/<d>/memories/<id>/**` for every **other** machine registered in `machines/machines.md`. A machine counts if it has a one-token `## <id>` heading whose block holds a `- Hostname:` line, the same rule `verify_setup.py` uses. This machine's id comes from the seed. |
+| `ask` | `machines/**` and `context/**`. A scope session may clear its own queue entries and propose `context/` changes, but only with your yes. |
+
+Re-run `bbb install` after registering a machine or adding a domain; the
+rules are a snapshot of `machines.md` and `projects/` at install time.
+
+**What these rules do not cover.** An `Edit(...)` rule binds every file-edit tool
+(Edit, Write, MultiEdit, NotebookEdit). It does not bind a shell: `echo >> file`,
+`cp` or `mv` run through Bash are not Edit calls. The sandbox can still block
+some Bash writes (see **Sandbox posture**), but these cross-scope rules make no
+claim about Bash. Like every tier rule they are guardrails against accident, not
+a security boundary (ADR-0019).
 
 ## Windows pre-flight
 

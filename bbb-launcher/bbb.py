@@ -204,13 +204,68 @@ def apply_or_diff(dry: bool, dst: Path, new_text: str):
     dst.write_text(new_text, encoding="utf-8", newline="\n")
 
 
+SAFE_MACHINE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+
+
+def registered_machine_ids(vault: Path) -> list:
+    """Machine ids registered in machines/machines.md, sorted.
+
+    Same rule as verify_setup.registry_hostnames and sh bbb
+    registered_machine_ids: a one-token '## <id>' heading whose block has a
+    '- Hostname:' line. An id that is not plain [A-Za-z0-9._-] is skipped: it
+    could not form a safe Edit() rule.
+    """
+    path = vault / "machines" / "machines.md"
+    if not path.is_file():
+        return []
+    out, current = set(), None
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        heading = re.match(r"^##[ \t]+([^ \t]+)[ \t]*$", line)
+        if heading:
+            current = heading.group(1).replace("`", "")
+            continue
+        if line.startswith("#"):
+            current = None
+            continue
+        if current and re.match(r"^[ \t]*[-*][ \t]*hostname:", line, re.IGNORECASE):
+            out.add(current)
+            current = None
+    return sorted(i for i in out if SAFE_MACHINE_ID.fullmatch(i))
+
+
+def cross_scope_rules(vault: Path, vp: str, domain: str, machine: str) -> dict:
+    """{"deny": [...], "ask": [...]}: what a domain session may not edit outside
+    its own scope (rec C). Identical to sh bbb cross_scope_rules.
+
+    deny: every other domain folder, root memories/ and root decisions/ (the
+          VAULT ledger is root-session only), and this domain's memory folder
+          for every OTHER machine registered in machines/machines.md;
+    ask:  machines/ and context/ (a scope session clears its own queue entries
+          and proposes context changes, with the user's yes).
+    Edit() rules bind every file-edit tool, not Bash; see README.
+    """
+    projects = vault / "projects"
+    others = sorted(
+        p.name for p in projects.iterdir()
+        if p.is_dir() and not p.name.startswith(".") and p.name != domain
+    ) if projects.is_dir() else []
+    deny = [f"Edit({vp}/projects/{o}/**)" for o in others]
+    deny += [f"Edit({vp}/memories/**)", f"Edit({vp}/decisions/**)"]
+    deny += [f"Edit({vp}/projects/{domain}/memories/{i}/**)"
+             for i in registered_machine_ids(vault) if i != machine]
+    ask = [f"Edit({vp}/machines/**)", f"Edit({vp}/context/**)"]
+    return {"deny": sorted(set(deny)), "ask": sorted(set(ask))}
+
+
 def gen_domain_config(vault: Path, machine: str, domain: str, py: str, dry: bool):
     ddir = vault / "projects" / domain
     frag_path = LAUNCHER_DIR / "domains" / f"{domain}.json"
     frag_raw = read_json(frag_path) if frag_path.is_file() else {}
 
     vp = claude_abs_rule_prefix(vault)
-    gov = ["decisions/**", "context/**", ".claude/**", "AGENTS.md", "CLAUDE.md", "BBB.md"]
+    # context/ is not here: it is an ask (cross_scope_rules), not a deny.
+    gov = ["decisions/**", ".claude/**", "AGENTS.md", "CLAUDE.md", "BBB.md"]
+    cross = cross_scope_rules(vault, vp, domain, machine)
     hook_cmd = f'"{fwd(py)}" "{fwd(vault)}/.claude/hooks/twss.py" hook'
 
     base = {
@@ -220,7 +275,9 @@ def gen_domain_config(vault: Path, machine: str, domain: str, py: str, dry: bool
                 [f"Edit({vp}/{g})" for g in gov]
                 + [f"Edit({vp}/projects/{domain}/.claude/**)"]
                 + ["Read(**/.env)", "Read(**/*.pem)", "Read(**/*.key)"]
+                + cross["deny"]
             ),
+            "ask": cross["ask"],
             "allow": [f"Edit({vp}/projects/{domain}/.twss-queue.txt)"],
         },
         "sandbox": {"enabled": True, "autoAllowBashIfSandboxed": False},
@@ -247,6 +304,9 @@ def gen_domain_config(vault: Path, machine: str, domain: str, py: str, dry: bool
     )
     merged["permissions"]["deny"] = sorted(
         set((base_perms.get("deny") or []) + (frag_perms.get("deny") or []))
+    )
+    merged["permissions"]["ask"] = sorted(
+        set((base_perms.get("ask") or []) + (frag_perms.get("ask") or []))
     )
 
     apply_or_diff(

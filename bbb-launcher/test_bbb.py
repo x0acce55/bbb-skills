@@ -62,7 +62,17 @@ def make_vault():
         "enabledMcpjsonServers": ["northstar-resources-inventory"],
     }, indent=2) + "\n", encoding="utf-8")
     xdg = tmp / "xdg"
+    # Machine registry: this machine (test-box) and one other (other-box).
+    (vault / "machines").mkdir()
+    (vault / "machines" / "machines.md").write_text(
+        "# Machines\n\n## Home machine per scope\n\n| Scope | Home machine |\n\n"
+        "## test-box\n\n- Hostname: TESTHOST\n\n"
+        "## other-box\n\n- Hostname: OTHERHOST\n\n"
+        "## Notes in this folder\n", encoding="utf-8")
     return tmp, vault, xdg
+
+
+PERMS_BY_RUNNER = {}
 
 
 for runner_name, cmd_prefix in [("bbb (sh)", ["sh", str(BBB_SH)]), ("bbb.py", [sys.executable, str(BBB_PY)])]:
@@ -133,6 +143,40 @@ for runner_name, cmd_prefix in [("bbb (sh)", ["sh", str(BBB_SH)]), ("bbb.py", [s
     check(f"{runner_name}: audacy-ticket-voice skill copied into projects/audacy/.claude/skills/",
           (vault / "projects/audacy/.claude/skills/audacy-ticket-voice/SKILL.md").is_file())
 
+    # Rec C: cross-scope enforcement in the generated domain settings.
+    vp = "/" + str(vault.resolve())
+    deny = au_settings["permissions"]["deny"]
+    ask = au_settings["permissions"].get("ask", [])
+    check(f"{runner_name}: rec C: audacy denies every other domain folder, not its own",
+          f"Edit({vp}/projects/personal/**)" in deny and f"Edit({vp}/projects/prove/**)" in deny
+          and f"Edit({vp}/projects/audacy/**)" not in deny, deny)
+    check(f"{runner_name}: rec C: audacy denies root memories/** and root decisions/**",
+          f"Edit({vp}/memories/**)" in deny and f"Edit({vp}/decisions/**)" in deny, deny)
+    check(f"{runner_name}: rec C: audacy denies other-box's memory folder, not this machine's",
+          f"Edit({vp}/projects/audacy/memories/other-box/**)" in deny
+          and not any("memories/test-box" in r for r in deny), deny)
+    check(f"{runner_name}: rec C: machines/** and context/** are ask, not deny",
+          f"Edit({vp}/machines/**)" in ask and f"Edit({vp}/context/**)" in ask
+          and not any("/machines/" in r or "/context/" in r for r in deny), (ask, deny))
+    check(f"{runner_name}: rec C: own decisions ledger and own memory stay editable",
+          not any(r in deny for r in (f"Edit({vp}/projects/audacy/decisions/**)",
+                                      f"Edit({vp}/projects/audacy/memories/**)")))
+    pr = json.loads((vault / "projects/prove/.claude/settings.json").read_text())["permissions"]
+    check(f"{runner_name}: rec C: prove denies audacy + personal and prove/memories/other-box",
+          f"Edit({vp}/projects/audacy/**)" in pr["deny"]
+          and f"Edit({vp}/projects/personal/**)" in pr["deny"]
+          and f"Edit({vp}/projects/prove/memories/other-box/**)" in pr["deny"]
+          and f"Edit({vp}/projects/prove/**)" not in pr["deny"], pr["deny"])
+    check(f"{runner_name}: rec C: root settings carry no cross-scope rules and no ask",
+          "ask" not in root_shared.get("permissions", {})
+          and not any(r.startswith("Edit(") for r in root_shared["permissions"]["deny"])
+          and "ask" not in root_local.get("permissions", {}), root_shared)
+    PERMS_BY_RUNNER[runner_name] = {
+        d: json.loads(json.dumps(json.loads(
+            (vault / f"projects/{d}/.claude/settings.json").read_text())["permissions"])
+            .replace(vp, "<VP>"))
+        for d in ("audacy", "personal", "prove")}
+
     # Personal & prove per-scope memory
     for d in ("personal", "prove"):
         dl = json.loads((vault / f"projects/{d}/.claude/settings.local.json").read_text())
@@ -181,6 +225,69 @@ for runner_name, cmd_prefix in [("bbb (sh)", ["sh", str(BBB_SH)]), ("bbb.py", [s
         check("bbb (sh): admin prints no-memory reminder to stderr",
               ap.returncode == 0 and ADMIN_REMINDER in ap.stderr,
               ap.stderr)
+
+print("\nrec C: sh and py generate identical permissions")
+check("rec C: bbb (sh) and bbb.py permissions identical for every domain (vault path normalised)",
+      PERMS_BY_RUNNER.get("bbb (sh)") == PERMS_BY_RUNNER.get("bbb.py")
+      and len(PERMS_BY_RUNNER) == 2,
+      json.dumps(PERMS_BY_RUNNER, indent=1)[:2000])
+
+# Function level, including the Windows //c/ prefix and registry edge cases.
+sys.path.insert(0, str(LAUNCHER_DIR))
+import bbb as bbb_mod  # noqa: E402
+
+with tempfile.TemporaryDirectory() as ctmp:
+    cv = Path(ctmp) / "V"
+    for d in ("audacy", "personal", "prove", ".hidden"):
+        (cv / "projects" / d).mkdir(parents=True)
+    (cv / "projects" / "projects.md").write_text("x\n")
+    (cv / "machines").mkdir()
+    (cv / "machines" / "machines.md").write_bytes((
+        "# Machines\r\n\r\n## Home machine per scope\r\n\r\n- Hostname: not-a-machine\r\n"
+        "## box-a\r\n\r\n- Hostname: A\r\n"
+        "### Tooling quirks\r\n\r\n- Hostname: under-a-subheading\r\n"
+        "## box-b\r\n* hostname: b\r\n"
+        "## `box-c`\r\n- Hostname: C\r\n"
+        "## no-host\r\n- Seed file: x\r\n"
+        "## bad)id\r\n- Hostname: D\r\n"
+        "## sub-only\r\n### nested\r\n- Hostname: E\r\n"
+        "### deep-box\r\n- Hostname: F\r\n").encode())
+    want_ids = ["box-a", "box-b", "box-c"]
+    py_ids = bbb_mod.registered_machine_ids(cv)
+    check("rec C: bbb.py registered_machine_ids parses one-token ## blocks with a Hostname line",
+          py_ids == want_ids, py_ids)
+    fns = subprocess.run(["sed", "-n", "/^registered_machine_ids() {/,/^}/p;/^cross_scope_rules() {/,/^}/p",
+                          str(BBB_SH)], capture_output=True, text=True).stdout
+    r = subprocess.run(["sh", "-c", fns + '\nregistered_machine_ids "$1"', "sh",
+                        str(cv / "machines" / "machines.md")], capture_output=True, text=True)
+    check("rec C: bbb (sh) registered_machine_ids matches bbb.py",
+          r.stdout.split() == want_ids, r.stdout + r.stderr)
+    for vp in ("//Users/j/BBB", "//c/Users/j/BBB"):
+        py_rules = bbb_mod.cross_scope_rules(cv, vp, "audacy", "box-b")
+        r = subprocess.run(["sh", "-c", fns + '\ncross_scope_rules "$1" "$2" "$3" "$4"', "sh",
+                            str(cv), vp, "audacy", "box-b"], capture_output=True, text=True)
+        try:
+            sh_rules = json.loads(r.stdout)
+        except ValueError:
+            sh_rules = None
+        want = {
+            "deny": sorted([f"Edit({vp}/projects/personal/**)", f"Edit({vp}/projects/prove/**)",
+                            f"Edit({vp}/memories/**)", f"Edit({vp}/decisions/**)",
+                            f"Edit({vp}/projects/audacy/memories/box-a/**)",
+                            f"Edit({vp}/projects/audacy/memories/box-c/**)"]),
+            "ask": sorted([f"Edit({vp}/machines/**)", f"Edit({vp}/context/**)"]),
+        }
+        check(f"rec C: bbb.py cross_scope_rules exact for {vp}", py_rules == want, py_rules)
+        check(f"rec C: bbb (sh) cross_scope_rules identical to bbb.py for {vp}",
+              sh_rules == py_rules, r.stdout + r.stderr)
+    check("rec C: Windows prefix keeps the //c/ form, never //C:/",
+          all(":" not in x for x in sum(bbb_mod.cross_scope_rules(
+              cv, "//c/Users/j/BBB", "prove", "box-a").values(), [])))
+    (cv / "machines" / "machines.md").unlink()
+    nr = bbb_mod.cross_scope_rules(cv, "//V", "prove", "box-a")
+    check("rec C: no machines.md -> no per-machine denies, domain denies kept",
+          not any("/memories/" in x and "/projects/" in x for x in nr["deny"])
+          and "Edit(//V/projects/audacy/**)" in nr["deny"], nr)
 
 # ---------------------------------------------------------------- seed (#5)
 # One path rule ($BBB_SEED_FILE > $XDG_CONFIG_HOME > ~/.config), the seed wins
