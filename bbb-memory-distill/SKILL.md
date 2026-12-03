@@ -186,6 +186,9 @@ Follow `bbb-vault-setup`'s conventions and the vault's `AGENTS.md`:
 - **ADRs:** start `status: proposed` and include real `Rejected` and `Consequences`
   sections. Write scope ADRs to `projects/<domain>/decisions/ADR-<DOMAIN>-NNNN-<kebab-title>.md`
   and VAULT ADRs (from vault root only) to `decisions/ADR-VAULT-NNNN-<kebab-title>.md`.
+  Get the number from `python <bbb-vault-setup>/scripts/adr_ids.py next --scope
+  <domain|vault> <vault>`, and name the ADR's full stem in the distill-log line, which
+  is how `check_vault.py` tells which machine wrote it if two collide.
   Never renumber or append to legacy `ADR-0001`–`ADR-0064`.
 - **Cross-reference decisions:** declare `decisions: [<ID>]` on the affected note's
   frontmatter. Never hand-edit `affects:` on the ADR — `build_index.py` generates it.

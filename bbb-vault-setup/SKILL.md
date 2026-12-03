@@ -283,8 +283,12 @@ One ledger per scope (ADR-0064), from `assets/templates/adr.md`:
   `decisions/ADR-VAULT-NNNN-kebab-title.md`.
 - The legacy `ADR-0001`–`ADR-0064` series is frozen: cite it, never add to it.
 
-Take the next number from the ledger's index. Gaps are fine; if two machines take the
-same number, give the later file a letter suffix (`ADR-AUDACY-0012b`), never renumber.
+Take the next number with `python <skill>/scripts/adr_ids.py next --scope <domain|vault>
+<vault>`, which prints e.g. `ADR-AUDACY-0013`. Gaps are fine. The number is free only
+on this machine's copy: if two machines take the same one before sync, `check_vault.py`
+reports the collision, naming each file's `created:` date and the machine whose
+distill-log records it; give the later file a letter suffix (`ADR-AUDACY-0012b`), never
+renumber.
 A scope's notes may cite VAULT ADRs; scopes never cite each other's, and
 `check_vault.py` reports it when they do.
 

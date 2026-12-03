@@ -216,6 +216,8 @@ def main():
     scenario_conflicts()
     print("\nscope folder names (rejected, never stripped)")
     scenario_scope_names()
+    print("\nadr_ids next and collision report (Rec I)")
+    scenario_adr_next()
     shutil.rmtree(ISOLATION, ignore_errors=True)
 
     print()
@@ -774,6 +776,80 @@ def scenario_scope_names():
         check("known-bad: check_vault reports both invalid scope ledgers",
               cv.returncode == 1 and "2 invalid scope ledgers" in o
               and "projects/prove-2/decisions" in o and "projects/vault/decisions" in o, o)
+
+
+def scenario_adr_next():
+    """`adr_ids.py next` picks the next number per scope; collisions name both machines."""
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "v"
+        make_per_scope(vault)
+        (vault / ".obsidian").mkdir(exist_ok=True)
+
+        def nxt(*a, **kw):
+            return run("adr_ids.py", "next", *a, **kw)
+
+        r = nxt("--scope", "audacy", vault)
+        check("next: audacy after 0001 and 0003b is 0004", r.stdout.strip() == "ADR-AUDACY-0004",
+              r.stdout + r.stderr)
+        r = nxt("--scope", "vault", vault)
+        check("next: VAULT ignores the frozen legacy series", r.stdout.strip() == "ADR-VAULT-0002",
+              r.stdout + r.stderr)
+        r = nxt("--scope", "prove", vault)
+        check("next: a scope with no domain folder exits 2",
+              r.returncode == 2 and not r.stdout, r.stdout + r.stderr)
+        (vault / "projects" / "prove").mkdir()
+        r = nxt("--scope", "prove", vault)
+        check("next: misplaced ADR-PROVE-0001 reserves 0001 once prove/ exists",
+              r.stdout.strip() == "ADR-PROVE-0002", r.stdout + r.stderr)
+        r = nxt("--scope", "personal", vault)
+        check("next: a domain with no ledger starts at 0001",
+              r.returncode == 0 and r.stdout.strip() == "ADR-PERSONAL-0001", r.stdout + r.stderr)
+        for bad in ("prove-2", "nosuch"):
+            r = nxt("--scope", bad, vault)
+            check(f"next: invalid scope {bad!r} exits 2", r.returncode == 2 and not r.stdout,
+                  r.stdout + r.stderr)
+        r = nxt("--scope", "audacy", cwd=vault / "projects" / "audacy",
+                env=test_env(BBB_VAULT_ROOT=""))
+        check("next: finds the vault by walking up from cwd",
+              r.stdout.strip() == "ADR-AUDACY-0004", r.stdout + r.stderr)
+
+        # Two machines both took ADR-AUDACY-0004 offline.
+        ad = vault / "projects" / "audacy" / "decisions"
+        adr(ad / "ADR-AUDACY-0004-from-mac.md", "Mac", "audacy-decisions")
+        adr(ad / "ADR-AUDACY-0004-from-win.md", "Win", "audacy-decisions")
+        win = ad / "ADR-AUDACY-0004-from-win.md"
+        win.write_text(win.read_text(encoding="utf-8").replace("created: 2026-08-25",
+                                                               "created: 2026-08-26"),
+                       encoding="utf-8")
+        mem = vault / "projects" / "audacy" / "memories"
+        write(mem / "mac-box" / "distill-log.md",
+              "- 2026-08-25 10:00 \u00b7 mac-box/claude-code/audacy-1a2b \u00b7 distill \u00b7 audacy"
+              " \u00b7 jit \u2192 [[ADR-AUDACY-0004-from-mac]]\n")
+        r = nxt("--scope", "audacy", vault)
+        check("next: after the collision, 0005", r.stdout.strip() == "ADR-AUDACY-0005",
+              r.stdout + r.stderr)
+        run("build_index.py", vault)
+        o = run("check_vault.py", vault).stdout
+        line = next((ln for ln in o.splitlines() if "ADR-AUDACY-0004 is carried by 2" in ln), "")
+        check("collision: reported", bool(line), o)
+        check("collision: names the machine from its distill-log",
+              "ADR-AUDACY-0004-from-mac [created 2026-08-25; written on mac-box (2026-08-25)]"
+              in line, line)
+        check("collision: says when no log names the writer",
+              "ADR-AUDACY-0004-from-win [created 2026-08-26; writer not recorded" in line, line)
+        check("collision: names the later file", line.endswith("later file: ADR-AUDACY-0004-from-win"),
+              line)
+        write(mem / "win-box" / "distill-log.md",
+              "- 2026-08-26 09:00 \u00b7 win-box/antigravity/audacy-9f9f \u00b7 distill \u00b7 audacy"
+              " \u00b7 jit \u2192 [[ADR-AUDACY-0004-from-win]]\n"
+              "- 2026-08-26 09:05 \u00b7 win-box/antigravity/audacy-9f9f \u00b7 distill \u00b7 audacy"
+              " \u00b7 jit \u2192 [[ADR-AUDACY-0004-from-winter]]\n")
+        o = run("check_vault.py", vault).stdout
+        line = next((ln for ln in o.splitlines() if "ADR-AUDACY-0004 is carried by 2" in ln), "")
+        check("collision: names both machines once both logs record them",
+              "written on mac-box (2026-08-25)" in line and "written on win-box (2026-08-26)" in line,
+              line)
+        check("collision: a longer stem is not a match", line.count("win-box") == 1, line)
 
 
 def scenario_cross_scope():

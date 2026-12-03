@@ -19,9 +19,23 @@ ADR-0049 files. The full filename stem *is* unique (basenames are unique
 vault-wide, ADR-0014), so an ADR is keyed by its stem everywhere, and a bare ID
 only resolves when exactly one file carries it. A bare ID shared by several
 files is ambiguous: tools report it and never guess.
+
+CLI:
+
+    python adr_ids.py next --scope <domain|vault> [<vault-root>]
+
+prints the next free ID for that scope (highest number in use anywhere in the
+vault for that scope, plus one), e.g. ADR-AUDACY-0013. The vault root is the
+argument, else $BBB_VAULT_ROOT, else the first folder above the current one that
+holds both .obsidian/ and BBB.md. Exit 2 when the scope or vault is invalid.
+The number is free on this machine's copy only: another machine may take the
+same one before sync delivers it, and check_vault then reports the collision.
 """
 
+import argparse
+import os
 import re
+import sys
 from collections import defaultdict
 from pathlib import Path
 
@@ -215,3 +229,123 @@ class Ledger:
                            + ("decisions/" if aid.scope == ROOT_SCOPE
                               else f"projects/{aid.scope.lower()}/decisions/"))
         return out
+
+
+def next_id(vault: Path, scope_folder: str) -> str:
+    """Next free ID for a scope: 'vault' or a domain folder name.
+
+    Counts every file in the vault that carries the scope's ID shape, not only
+    the ones in its own ledger, so a misplaced ADR-AUDACY-0007 elsewhere still
+    reserves 0007. Legacy IDs never count: the legacy series is frozen.
+    """
+    if scope_folder == ROOT_SCOPE.lower():
+        scope = ROOT_SCOPE
+    else:
+        scope = scope_name(scope_folder)          # raises ScopeNameError
+        if not (vault / "projects" / scope_folder).is_dir():
+            raise ScopeNameError(f"no domain folder projects/{scope_folder}/ in {vault}")
+    ledger = Ledger(vault)
+    used = [aid.num for _p, aid, _s in ledger.by_stem.values() if aid.scope == scope]
+    return f"ADR-{scope}-{max(used, default=0) + 1:04d}"
+
+
+_CREATED_RE = re.compile(r"^created:\s*['\"]?([0-9]{4}-[0-9]{2}-[0-9]{2})", re.MULTILINE)
+_LOG_GLOB = "projects/*/memories/*/distill-log.md"
+
+
+def _created(path: Path):
+    try:
+        head = path.read_text(encoding="utf-8", errors="replace")[:2000]
+    except OSError:
+        return None
+    m = _CREATED_RE.search(head)
+    return m.group(1) if m else None
+
+
+def writers(vault: Path, stem: str):
+    """Machines whose distill-log names this ADR, as ['machine (YYYY-MM-DD)'].
+
+    ADRs carry no author field, so the distill log is the only record of which
+    machine wrote one: a distill line ends `-> [[note]], ...` and its second
+    field is the stamp <machine>/<agent>/<session>. Empty when no log names it.
+    """
+    pat = re.compile(r"(?<![\w-])" + re.escape(stem) + r"(?![\w-])")
+    out = []
+    for log in sorted(vault.glob(_LOG_GLOB)):
+        try:
+            lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            if not pat.search(line):
+                continue
+            fields = [f.strip() for f in line.lstrip("- ").split("\u00b7")]
+            machine = log.parent.name
+            if len(fields) > 1 and "/" in fields[1]:
+                machine = fields[1].split("/")[0]
+            date = fields[0].split()[0] if fields and fields[0] else "?"
+            entry = f"{machine} ({date})"
+            if entry not in out:
+                out.append(entry)
+    return out
+
+
+def collision_report(vault: Path, stems):
+    """One line per file sharing an ID: created date and the machine that wrote it.
+
+    Names the later file (by created:) when the dates differ, since that is the
+    one to give a letter suffix.
+    """
+    ledger = Ledger(vault)
+    parts, dated = [], []
+    for stem in stems:
+        path = ledger.by_stem[stem][0] if stem in ledger.by_stem else None
+        created = _created(path) if path else None
+        who = writers(vault, stem)
+        parts.append(f"{stem} [created {created or '?'}; "
+                     + (f"written on {', '.join(who)}" if who
+                        else "writer not recorded in any distill-log") + "]")
+        dated.append((created or "", stem))
+    line = ", ".join(parts)
+    dates = {d for d, _s in dated}
+    if len(dates) == len(dated) and "" not in dates:
+        line += f"; later file: {max(dated)[1]}"
+    return line
+
+
+def find_vault(explicit=None):
+    if explicit:
+        return Path(explicit).expanduser()
+    env = os.environ.get("BBB_VAULT_ROOT")
+    if env:
+        return Path(env).expanduser()
+    here = Path.cwd().resolve()
+    for p in (here, *here.parents):
+        if (p / ".obsidian").is_dir() and (p / "BBB.md").is_file():
+            return p
+    return None
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="ADR IDs for the BBB vault's ledgers.")
+    sub_ = ap.add_subparsers(dest="command", required=True)
+    p = sub_.add_parser("next", help="print the next free ID for a scope")
+    p.add_argument("--scope", required=True, help="domain folder name, or 'vault'")
+    p.add_argument("vault", nargs="?", default=None)
+    args = ap.parse_args(argv)
+
+    vault = find_vault(args.vault)
+    if vault is None or not vault.is_dir():
+        print("vault not found: pass it, set BBB_VAULT_ROOT, or run inside it",
+              file=sys.stderr)
+        return 2
+    try:
+        print(next_id(vault, args.scope))
+    except ScopeNameError as exc:
+        print(f"invalid scope: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

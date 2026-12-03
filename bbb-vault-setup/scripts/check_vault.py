@@ -42,7 +42,7 @@ from build_index import (  # noqa: E402
 )
 from adr_ids import (  # noqa: E402
     Ledger, KNOWN_LEGACY_DUPLICATES, ROOT_SCOPE, ScopeNameError, clean_ref,
-    invalid_ledgers, is_adr_stem, parse_adr, scope_name,
+    collision_report, invalid_ledgers, is_adr_stem, parse_adr, scope_name,
 )
 import memlock  # noqa: E402
 
@@ -277,8 +277,13 @@ def main():
     # repaired by giving the later file a letter suffix, never by renumbering.
     dup_ids, known_dups = [], []
     for aid, adr_stems in sorted(ledger.duplicates().items()):
-        line = f"{aid} is carried by {len(adr_stems)} files: {', '.join(adr_stems)}"
-        (known_dups if aid in KNOWN_LEGACY_DUPLICATES else dup_ids).append(line)
+        if aid in KNOWN_LEGACY_DUPLICATES:
+            known_dups.append(f"{aid} is carried by {len(adr_stems)} files: "
+                              f"{', '.join(adr_stems)}")
+        else:
+            # Name the machines from the distill logs: ADRs carry no author.
+            dup_ids.append(f"{aid} is carried by {len(adr_stems)} files: "
+                           + collision_report(vault, adr_stems))
     section("duplicate ADR IDs (give the later file a letter suffix, e.g. 0012b)",
             dup_ids, str)
     if known_dups and not args.quiet:
