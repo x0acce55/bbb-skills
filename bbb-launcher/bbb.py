@@ -148,7 +148,7 @@ def parse_seed(path: Path) -> dict:
         v = v.strip()
         if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
             v = v[1:-1]
-        out[k] = v
+        out.setdefault(k, v)  # first match wins, as in sh bbb seed_get
     return out
 
 

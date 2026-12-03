@@ -50,11 +50,13 @@ seed_has() {
 }
 
 seed_get() {
-  # $1 = key. Prints its value: first match, CR and trailing blanks dropped,
-  # one pair of surrounding quotes removed.
+  # $1 = key. Prints its value: first match, CR and surrounding blanks dropped,
+  # then one matching pair of surrounding quotes removed (`t` stops after the
+  # first pair). Same rules as bbb.py parse_seed and verify_setup read_seed.
   [ -f "$SEED" ] || return 0
   sed -n -E "s/${SEED_LINE_RE}$1=//p" "$SEED" | head -n 1 | tr -d '\r' \
-    | sed -E -e 's/[[:space:]]+$//' -e "s/^'(.*)'\$/\1/" -e 's/^"(.*)"$/\1/'
+    | sed -E -e 's/^[[:space:]]+//' -e 's/[[:space:]]+$//' \
+    | sed -E -e "s/^'(.*)'\$/\1/" -e t -e 's/^"(.*)"$/\1/'
 }
 
 check_seed_value() {

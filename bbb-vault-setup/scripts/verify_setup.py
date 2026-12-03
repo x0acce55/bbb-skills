@@ -103,8 +103,9 @@ def seed_path() -> Path:
 
 
 def read_seed():
-    """BBB_* KEY=value lines from the seed file (`export ` prefix and quotes
-    allowed). Anything else in the file is ignored, never evaluated."""
+    """BBB_* KEY=value lines from the seed file (`export ` prefix and one pair
+    of quotes allowed; first match wins). Anything else in the file is ignored,
+    never evaluated. Same rules as bbb.py parse_seed and sh bbb seed_get."""
     path = seed_path()
     out = {}
     if not path.is_file():
@@ -119,8 +120,16 @@ def read_seed():
         key = key.strip()
         if not BBB_KEY.fullmatch(key):
             continue
-        out[key] = value.strip().strip('"').strip("'")
+        out.setdefault(key, unquote(value))  # first match wins, as in bbb and bbb.py
     return out
+
+
+def unquote(value):
+    """Strip blanks, then one matching pair of surrounding quotes (bbb.py's rule)."""
+    v = value.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+        v = v[1:-1]
+    return v
 
 
 def find_vault(explicit, seed=None):

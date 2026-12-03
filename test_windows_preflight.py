@@ -116,6 +116,38 @@ if sh and os.name != "nt":
 else:
     print("  skip  (no POSIX sh, or Windows: see the real-machine check below)")
 
+print("seed values: bbb.py, verify_setup.py and sh bbb parse alike (CRLF included)")
+SEED_CASES = [  # (line as written, value every parser must read)
+    ("BBB_VAULT_ROOT=/plain/path", "/plain/path"),
+    ("BBB_VAULT_ROOT='/single quoted'", "/single quoted"),
+    ('BBB_VAULT_ROOT="/double quoted"', "/double quoted"),
+    ("BBB_VAULT_ROOT=\"/tmp/end'\"", "/tmp/end'"),       # one pair only, not greedy
+    ("BBB_VAULT_ROOT='\"/x\"'", '"/x"'),                 # inner pair kept
+    ("BBB_VAULT_ROOT=\"/mismatch'", "\"/mismatch'"),     # unmatched: left as is
+    ("export BBB_VAULT_ROOT='/exported'  ", "/exported"),
+    ("BBB_VAULT_ROOT=/crlf\r", "/crlf"),
+    ("BBB_VAULT_ROOT=/first\nBBB_VAULT_ROOT=/second", "/first"),  # first match wins
+]
+sh_seed_fn = ""
+if sh:
+    src = (LAUNCHER / "bbb").read_text(encoding="utf-8")
+    sh_seed_fn = "\n".join(ln for ln in src.splitlines() if ln.startswith("SEED_LINE_RE="))
+    sh_seed_fn += "\n" + subprocess.run(["sed", "-n", "/^seed_get() {/,/^}/p", str(LAUNCHER / "bbb")],
+                                        capture_output=True, text=True).stdout
+for line, want in SEED_CASES:
+    f = tmp / "seed-case"
+    f.write_bytes((line + "\n").encode("utf-8"))
+    with patched_env(home=fake_home, BBB_SEED_FILE=str(f)):
+        got_py = bbb_mod.parse_seed(f).get("BBB_VAULT_ROOT")
+        got_vs = verify_setup.read_seed().get("BBB_VAULT_ROOT")
+    label = line.replace("\r", "\\r").replace("\n", "\\n")
+    check(f"bbb.py reads {label!r} as {want!r}", got_py == want, repr(got_py))
+    check(f"verify_setup.py agrees on {label!r}", got_vs == got_py, f"{got_vs!r} != {got_py!r}")
+    if sh_seed_fn and os.name != "nt":
+        r = subprocess.run([sh, "-c", sh_seed_fn + '\nSEED="$1"; seed_get BBB_VAULT_ROOT', "sh", str(f)],
+                           capture_output=True, text=True, timeout=30)
+        check(f"sh bbb agrees on {label!r}", r.stdout.rstrip("\n") == got_py, repr(r.stdout))
+
 print("home on Windows: Python reads USERPROFILE, not HOME")
 saved = {k: os.environ.get(k) for k in ("HOME", "USERPROFILE")}
 try:
