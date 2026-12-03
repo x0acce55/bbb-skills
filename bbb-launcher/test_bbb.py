@@ -529,5 +529,63 @@ with tempfile.TemporaryDirectory() as wtmp:
         else:
             sys.modules.pop("winreg", None)
 
+# ---- rec E: bbb install --session-check (opt-in SessionStart hook) ----
+print("\nrec E: install --session-check registers the read-only session check")
+SC_SCRIPT = (LAUNCHER_DIR.parent / "bbb-vault-setup" / "scripts" / "session_check.py").resolve()
+SC_TAILS = {}
+for runner_name, cmd_prefix in [("bbb (sh)", ["sh", str(BBB_SH)]), ("bbb.py", [sys.executable, str(BBB_PY)])]:
+    tmp, vault, xdg = make_vault()
+    env = {k: val for k, val in os.environ.items() if not k.startswith("BBB_")}
+    env.update(XDG_CONFIG_HOME=str(xdg), BBB_BIN_DIR=str(tmp / "bin"))
+    (tmp / "bin").mkdir()
+    rv = vault.resolve()
+
+    def session_start(d):
+        return json.loads((vault / f"projects/{d}/.claude/settings.json").read_text()) \
+            .get("hooks", {}).get("SessionStart")
+
+    p = subprocess.run([*cmd_prefix, "install", str(vault)], capture_output=True, text=True, env=env)
+    check(f"{runner_name}: default install registers no SessionStart hook",
+          p.returncode == 0 and all(session_start(d) is None for d in ("audacy", "personal", "prove")),
+          p.stderr)
+    p = subprocess.run([*cmd_prefix, "install", "--session-check", str(vault)],
+                       capture_output=True, text=True, env=env)
+    hooks = session_start("audacy") or [{}]
+    cmd = (hooks[0].get("hooks") or [{}])[0].get("command", "")
+    tail = f' "{SC_SCRIPT.as_posix()}" --vault "{rv.as_posix()}" --scope audacy'
+    check(f"{runner_name}: --session-check registers session_check.py for each domain with --vault/--scope",
+          p.returncode == 0 and len(hooks) == 1 and cmd.endswith(tail) and cmd.startswith('"')
+          and (session_start("prove") or [{}])[0]["hooks"][0]["command"].endswith("--scope prove"),
+          p.stderr + cmd)
+    # Each runner gets its own temp vault, so compare with that path normalized.
+    SC_TAILS[runner_name] = ((cmd[cmd.index('" ') + 1:] if '" ' in cmd else cmd)
+                             .replace(rv.as_posix(), "<VAULT>"),
+                             (hooks[0].get("hooks") or [{}])[0].get("timeout"))
+    root_s = json.loads((vault / ".claude/settings.json").read_text())
+    check(f"{runner_name}: --session-check leaves root settings without a SessionStart hook",
+          "SessionStart" not in json.dumps(root_s)
+          and "SessionStart" not in (vault / ".claude/settings.local.json").read_text())
+    check(f"{runner_name}: --session-check keeps the twss PreToolUse hook",
+          json.loads((vault / "projects/audacy/.claude/settings.json").read_text())["hooks"]
+          .get("PreToolUse", [{}])[0].get("matcher") == "Bash")
+    # The registered command runs: exit 0, and its stdout is empty or hook JSON.
+    hp = subprocess.run(cmd, shell=True, capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                        env=dict(env, HOME=str(tmp), BBB_SEED_FILE=str(xdg / "bbb" / "env")))
+    check(f"{runner_name}: the registered command runs, exit 0, output is hook JSON",
+          hp.returncode == 0 and (hp.stdout == "" or
+                                  json.loads(hp.stdout)["hookSpecificOutput"]["hookEventName"] == "SessionStart"),
+          hp.stdout + hp.stderr)
+    p = subprocess.run([*cmd_prefix, "install", str(vault)], capture_output=True, text=True, env=env)
+    check(f"{runner_name}: re-running install without the flag removes the hook (default off)",
+          p.returncode == 0 and session_start("audacy") is None, p.stderr)
+    p = subprocess.run([*cmd_prefix, "install", "--dry-run", "--session-check", str(vault)],
+                       capture_output=True, text=True, env=env)
+    check(f"{runner_name}: --dry-run --session-check shows the hook, writes nothing",
+          p.returncode == 0 and "session_check.py" in p.stdout and session_start("audacy") is None,
+          p.stdout[-500:] + p.stderr)
+check("rec E: bbb (sh) and bbb.py register the same hook (after the interpreter) and timeout",
+      SC_TAILS.get("bbb (sh)") == SC_TAILS.get("bbb.py") and len(SC_TAILS) == 2
+      and SC_TAILS["bbb.py"][1] == 5, SC_TAILS)
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

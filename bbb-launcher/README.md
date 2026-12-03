@@ -15,6 +15,7 @@ bbb admin --ro               read-only session at the vault root
 bbb                          list domains
 bbb install <vault>          (re)generate all per-machine config
 bbb install --dry-run <vault> preview masked diffs against disk without writing
+bbb install --session-check <vault>  also register the session-start check (opt-in)
 ```
 
 The `bbb` script (and cross-platform Python port `bbb.py` for Windows/macOS/Linux)
@@ -99,6 +100,36 @@ repo. It:
 It does **not** trust the domain folders — that is interactive and per machine.
 See **Trust each domain once** below; until it is done the generated grants do
 not fire.
+
+### Optional: the session-start check (`--session-check`)
+
+```sh
+sh bbb-launcher/bbb install --session-check /path/to/vault/BBB
+python3 bbb-launcher/bbb.py install --session-check /path/to/vault/BBB
+```
+
+Off by default, and **you run it**: agents don't install hooks. With the flag, step 2
+also adds a `SessionStart` hook to each domain's `.claude/settings.json` that runs
+`bbb-vault-setup/scripts/session_check.py --vault <vault> --scope <domain>` from
+this repo (timeout 5 s). Re-running `bbb install` without the flag removes the
+hook again; `--dry-run --session-check` previews it without writing. The vault
+root's settings never get it.
+
+The check runs the AGENTS.md session-start checks and says something only when
+one needs attention:
+
+- the scope's `MEMORY.md` for this machine is over 8 KB, or has entries older than 14 days,
+- the scope's `distill-log.md` has no `sweep` line in the last 7 days,
+- a Claude Code shadow buffer exists under `~/.claude/projects/<launch path>/memory/`
+  (file count and names only, never contents),
+- setup drift: no seed, a seed that disagrees with the environment or points at another
+  vault, an unregistered machine, or a domain `autoMemoryDirectory` that is wrong or missing,
+- open entries for this machine in `machines/cross-machine-actions.md` (the count, and
+  the first line of the topmost one; entries marked DONE but not cleared are counted
+  separately).
+
+It is read-only, uses only the Python standard library, finishes in well under
+200 ms, and always exits 0, so a failure in it can never block a session.
 
 `bbb` (sh) requires `jq`; `bbb.py` uses Python 3 stdlib only (no `jq` needed, works on
 Windows `prove-desktop-win` as well as macOS/Linux). On launch both read the seed

@@ -351,6 +351,7 @@ Two checks at different cadences, because they catch different kinds of decay.
 
 | When | Command | Catches |
 | --- | --- | --- |
+| Every session start | `session_check.py` | The AGENTS.md session-start checks: a scope's `MEMORY.md` over 8 KB or with entries older than 14 days, no `sweep` in 7 days, a shadow buffer, setup drift, queue entries owed by this machine |
 | After any batch of edits | `build_index.py` then `check_vault.py` | Structural breakage. Seconds to run. |
 | Monthly, or when the vault feels untrustworthy | `health_report.py` | Semantic rot: stale summaries, dormant projects marked active, decisions left proposed, notes unreachable by clicking, context over budget |
 | Weekly | `bbb-memory-distill` | Buffers accumulating without promotion |
@@ -359,6 +360,30 @@ Two checks at different cadences, because they catch different kinds of decay.
 The health report reports nothing as an error. Every finding is a prompt for a judgment
 the tooling cannot make -- whether a project is genuinely paused, whether a summary still
 describes its note. Present them to the user that way rather than as failures.
+
+### The session-start check
+
+`session_check.py` runs the AGENTS.md session-start checks in one pass, so an agent
+does not have to remember them. It is read-only, stdlib only, finishes well under 200 ms,
+and always exits 0, even when something inside it fails. It prints nothing when there
+is nothing to act on. A shadow buffer is reported by count and file names only, never
+contents, and queue entries by their count and the topmost entry's first line.
+
+```
+python scripts/session_check.py --text
+python scripts/session_check.py --vault <vault> --scope <domain> --text
+```
+
+It finds the vault and scope the way "Who you are" in AGENTS.md does: `--vault`, then
+`$BBB_VAULT_ROOT`, then walking up from the launch folder, then the seed. The scope is
+`--scope`, then `$BBB_SESSION_DOMAIN`, then the domain folder you launched in, else
+`vault`. Without `--text` it prints Claude Code SessionStart hook JSON. Antigravity,
+Gemini CLI and other agents run it with `--text` at session start and tell the user what
+it found, as offers rather than actions.
+
+For Claude Code, `bbb install --session-check <vault>` registers it as a SessionStart
+hook in each domain's generated settings. That is off by default and the user runs it
+(see the bbb-launcher README).
 
 ### The enforcement ladder
 
@@ -407,6 +432,7 @@ to a convention still in flux breaks every time the convention moves.
 - `scripts/check_vault.py` — fast structural check, run constantly
 - `scripts/health_report.py` — slow semantic check, run monthly
 - `scripts/memlock.py` — the local distillation lock
+- `scripts/session_check.py` — the read-only session-start check (always exits 0)
 - `scripts/adr_ids.py` — ADR ID parsing and the per-scope ledgers, shared by the others
 - `scripts/test_frontmatter.py`, `scripts/test_build_index.py` — this skill's test
   suites (the second also covers `check_vault`, `verify_setup`, `memlock` and
@@ -416,6 +442,8 @@ to a convention still in flux breaks every time the convention moves.
 - `scripts/test_cli_docs.py` — the CLI contract: every `python ….py` command quoted in
   this repo's docs, and in each script's own usage text, must parse against that
   script's real arguments. Documented commands drifted from the code once already.
+- `scripts/test_session_check.py` — the session-start check's tests, including the
+  200 ms budget measured on the live vault when one is found.
 - Run everything with `python run_tests.py` at the root of the bbb-skills repo (all
   suites above plus `bbb-launcher` and `twss`, and `sh -n` on the POSIX launcher) after
   changing any script or any doc that quotes a command, and once on any new machine to

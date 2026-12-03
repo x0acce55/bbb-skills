@@ -4,8 +4,8 @@
     python run_tests.py         # one line per suite; full output of any that fail
     python run_tests.py -v      # full output of every suite
 
-Suites: bbb-vault-setup (frontmatter, integration, CLI<->docs contract),
-bbb-launcher, twss (hook, installer), Windows pre-flight (seed, lock and
+Suites: bbb-vault-setup (frontmatter, integration, CLI<->docs contract, session-start
+check), bbb-launcher, twss (hook, installer), Windows pre-flight (seed, lock and
 liveness paths; real checks when run on Windows), plus `sh -n` on the POSIX launcher where a
 POSIX sh exists. Plain python, no dependencies; works on macOS, Linux and Windows.
 Run it after changing any script or any doc that quotes a command, and once on a
@@ -23,6 +23,7 @@ SUITES = [
     "bbb-vault-setup/scripts/test_frontmatter.py",
     "bbb-vault-setup/scripts/test_build_index.py",
     "bbb-vault-setup/scripts/test_cli_docs.py",
+    "bbb-vault-setup/scripts/test_session_check.py",
     "bbb-launcher/test_bbb.py",
     "twss/test_twss.py",
     "twss/test_install.py",

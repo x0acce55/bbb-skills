@@ -6,8 +6,11 @@
 #   bbb <domain> [args...]           elevated session at the domain root (default mode)
 #   bbb <domain> --ro [args]         read-only session at the domain root (plan mode)
 #   bbb admin [--ro] [args]          privileged session at the vault root (acceptEdits)
-#   bbb install [--dry-run] [vault]  write seed, generate per-domain config, update
-#                                    root settings, copy domain skills, link bbb
+#   bbb install [--dry-run] [--session-check] [vault]
+#                                    write seed, generate per-domain config, update
+#                                    root settings, copy domain skills, link bbb;
+#                                    --session-check also registers session_check.py
+#                                    as a SessionStart hook in each domain (opt-in)
 #
 # Extra args pass through to claude. Session config (deny rules, MCP gating,
 # sandbox, per-scope memory, hooks) lives in each domain's generated .claude/
@@ -169,8 +172,9 @@ cross_scope_rules() {
 }
 
 gen_domain_config() {
-  # $1 = vault root, $2 = machine id, $3 = domain name, $4 = interpreter, $5 = dry_run
-  v="$1" m="$2" d="$3" py="$4" dry="$5"
+  # $1 = vault root, $2 = machine id, $3 = domain name, $4 = interpreter, $5 = dry_run,
+  # $6 = 1 to register session_check.py as a SessionStart hook (opt-in, rec E)
+  v="$1" m="$2" d="$3" py="$4" dry="$5" sc="${6:-0}"
   vp="$(abs_rule_prefix "$v")" || die "cannot form a Claude Code absolute rule for $v (UNC, relative, drive-relative or / path)"
   cross="$(cross_scope_rules "$v" "$vp" "$d" "$m")" || die "cannot compute cross-scope rules for $d"
   ddir="$v/projects/$d"
@@ -185,7 +189,12 @@ gen_domain_config() {
   # settings (hooks), plus tier guardrails (denies, sandbox). Per-scope
   # autoMemoryDirectory is placed in settings.local.json (per-machine file,
   # respected by Claude Code's security contract).
-  jq -n --arg v "$v" --arg vp "$vp" --arg d "$d" --arg py "$py" --argjson cross "$cross" '
+  sc_cmd=""
+  if [ "$sc" = "1" ]; then
+    sc_cmd="\"$py\" \"$REPO_DIR/bbb-vault-setup/scripts/session_check.py\" --vault \"$v\" --scope $d"
+  fi
+  jq -n --arg v "$v" --arg vp "$vp" --arg d "$d" --arg py "$py" --argjson cross "$cross" \
+        --arg sc_cmd "$sc_cmd" '
     # context/ is not here: it is an ask (cross_scope_rules), not a deny.
     def gov: ["decisions/**", ".claude/**",
               "AGENTS.md", "CLAUDE.md", "BBB.md"];
@@ -214,7 +223,11 @@ gen_domain_config() {
                        timeout: 10 } ] }
         ]
       }
-    }' > "$base_tmp"
+    }
+    # Opt-in read-only session-start check (bbb install --session-check).
+    | if $sc_cmd != "" then
+        .hooks.SessionStart = [ { hooks: [ { type: "command", command: $sc_cmd, timeout: 5 } ] } ]
+      else . end' > "$base_tmp"
 
   # Merge domain fragment over base. Strip mcpServers (goes to .mcp.json) and
   # skills (copied to .claude/skills/). Concatenate permissions.allow/deny and
@@ -303,10 +316,12 @@ gen_domain_config() {
 
 do_install() {
   dry=0
+  sc=0
   v=""
   for arg in "$@"; do
     case "$arg" in
       --dry-run|-n) dry=1 ;;
+      --session-check) sc=1 ;;
       *) [ -z "$v" ] && v="$arg" || die "unexpected argument: $arg" ;;
     esac
   done
@@ -315,7 +330,7 @@ do_install() {
     v="${BBB_VAULT_ROOT:-}"
     [ -n "$v" ] || v="$(seed_get BBB_VAULT_ROOT)"
   fi
-  [ -n "$v" ] || die "install needs a vault root: bbb install [--dry-run] <vault-root>"
+  [ -n "$v" ] || die "install needs a vault root: bbb install [--dry-run] [--session-check] <vault-root>"
   v="$(cd "$v" && pwd -P)"
 
   local_json="$v/.claude/settings.local.json"
@@ -367,7 +382,7 @@ do_install() {
   # 2. Per-domain config from fragments.
   for ddir in "$v"/projects/*/; do
     [ -d "$ddir" ] || continue
-    gen_domain_config "$v" "$m" "$(basename "$ddir")" "$py" "$dry"
+    gen_domain_config "$v" "$m" "$(basename "$ddir")" "$py" "$dry" "$sc"
   done
 
   # 3. Vault root settings.json: universal credential read-denies (ADR-0020)
@@ -433,7 +448,7 @@ do_install() {
 # ------------------------------------------------------------------- launch
 
 usage() {
-  echo "usage: bbb <domain> [--ro] | bbb admin [--ro] | bbb install [--dry-run] [vault-root]"
+  echo "usage: bbb <domain> [--ro] | bbb admin [--ro] | bbb install [--dry-run] [--session-check] [vault-root]"
   if [ -f "$SEED" ]; then
     uv="$(seed_get BBB_VAULT_ROOT)"
     echo "domains ($uv/projects):"

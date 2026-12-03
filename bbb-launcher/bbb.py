@@ -8,9 +8,13 @@ Usage:
     python bbb.py <domain> [args...]           elevated session at projects/<domain>
     python bbb.py <domain> --ro [args...]      read-only session (plan mode)
     python bbb.py admin [--ro] [args...]       privileged session at vault root
-    python bbb.py install [--dry-run] [vault]  write seed, generate per-domain
+    python bbb.py install [--dry-run] [--session-check] [vault]
+                                               write seed, generate per-domain
                                                config, update root settings,
-                                               copy domain skills, write shims
+                                               copy domain skills, write shims;
+                                               --session-check also registers
+                                               session_check.py as a SessionStart
+                                               hook in each domain (opt-in)
 """
 
 import difflib
@@ -257,7 +261,14 @@ def cross_scope_rules(vault: Path, vp: str, domain: str, machine: str) -> dict:
     return {"deny": sorted(set(deny)), "ask": sorted(set(ask))}
 
 
-def gen_domain_config(vault: Path, machine: str, domain: str, py: str, dry: bool):
+def session_check_command(vault: Path, domain: str, py: str) -> str:
+    """The opt-in SessionStart hook command (rec E); same string as sh bbb."""
+    script = REPO_DIR / "bbb-vault-setup" / "scripts" / "session_check.py"
+    return f'"{fwd(py)}" "{fwd(script)}" --vault "{fwd(vault)}" --scope {domain}'
+
+
+def gen_domain_config(vault: Path, machine: str, domain: str, py: str, dry: bool,
+                      session_check: bool = False):
     ddir = vault / "projects" / domain
     frag_path = LAUNCHER_DIR / "domains" / f"{domain}.json"
     frag_raw = read_json(frag_path) if frag_path.is_file() else {}
@@ -290,6 +301,9 @@ def gen_domain_config(vault: Path, machine: str, domain: str, py: str, dry: bool
             ]
         },
     }
+    if session_check:  # opt-in read-only session-start check (bbb install --session-check)
+        base["hooks"]["SessionStart"] = [{"hooks": [{
+            "type": "command", "command": session_check_command(vault, domain, py), "timeout": 5}]}]
 
     frag_settings = {
         k: v
@@ -443,10 +457,13 @@ def write_shims(dry: bool):
 
 def do_install(argv: list) -> int:
     dry = False
+    session_check = False
     vault_arg = None
     for a in argv:
         if a in ("--dry-run", "-n"):
             dry = True
+        elif a == "--session-check":
+            session_check = True
         elif vault_arg is None:
             vault_arg = a
         else:
@@ -458,7 +475,8 @@ def do_install(argv: list) -> int:
 
     v_str = vault_arg or os.environ.get("BBB_VAULT_ROOT") or seed_env.get("BBB_VAULT_ROOT")
     if not v_str:
-        print("bbb: install needs a vault root: bbb.py install [--dry-run] <vault-root>", file=sys.stderr)
+        print("bbb: install needs a vault root: bbb.py install [--dry-run] [--session-check] <vault-root>",
+              file=sys.stderr)
         return 1
     vault = Path(v_str).expanduser().resolve()
     if not vault.is_dir():
@@ -499,7 +517,7 @@ def do_install(argv: list) -> int:
     projects_dir = vault / "projects"
     if projects_dir.is_dir():
         for ddir in sorted(p for p in projects_dir.iterdir() if p.is_dir() and not p.name.startswith(".")):
-            gen_domain_config(vault, machine, ddir.name, py, dry)
+            gen_domain_config(vault, machine, ddir.name, py, dry, session_check)
 
     # 3. Vault root settings.json
     root_json = vault / ".claude" / "settings.json"
@@ -538,7 +556,8 @@ def do_install(argv: list) -> int:
 
 
 def usage(out=sys.stdout):
-    print("usage: bbb.py <domain> [--ro] | bbb.py admin [--ro] | bbb.py install [--dry-run] [vault-root]", file=out)
+    print("usage: bbb.py <domain> [--ro] | bbb.py admin [--ro] | "
+          "bbb.py install [--dry-run] [--session-check] [vault-root]", file=out)
     seed = seed_path()
     if seed.is_file():
         v = parse_seed(seed).get("BBB_VAULT_ROOT", "")
