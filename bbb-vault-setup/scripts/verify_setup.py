@@ -31,6 +31,15 @@ settings.local.json sets autoMemoryDirectory to
 <vault>/projects/<domain>/memories/<machine-id>, and the root sets
 autoMemoryEnabled: false. Until the migration has run these are warnings.
 
+Scope config lives in the scope (ADR-VAULT-0004): servers named in any
+projects/<domain>/.mcp.json are warned about at user level (~/.claude.json,
+~/.claude/settings.json, ~/.gemini/settings.json), in the vault root's local scope
+or root .mcp.json; a .claude/ or .mcp.json below domain level is a warning.
+
+Sync: only a .git folder means git (then .gitignore must list settings.local.json).
+Otherwise Obsidian Sync, when core-plugins.json enables it, skips .claude/; with no
+known sync tool the check is a warning.
+
 Usage:
     python verify_setup.py [vault-root] [--json] [--quiet]
 
@@ -197,8 +206,8 @@ def scope_memory(root: Path, machine):
             except json.JSONDecodeError:
                 shared_mem = None
             if shared_mem:
-                out.append((WARN, f"{domain.name}: autoMemoryDirectory in synced settings.json",
-                            "a machine path in a synced file is inherited by every machine; "
+                out.append((WARN, f"{domain.name}: autoMemoryDirectory in settings.json",
+                            "Claude Code ignores autoMemoryDirectory in project settings.json; "
                             "move it to settings.local.json"))
     return out
 
@@ -226,14 +235,131 @@ def read_settings(root: Path):
 
 
 def sync_excluded(root: Path) -> bool:
-    """Is settings.local.json kept out of sync? Only git is checkable from here."""
-    for name in (".gitignore", ".syncignore"):
-        f = root / name
-        if f.exists() and "settings.local.json" in f.read_text(
-            encoding="utf-8", errors="replace"
-        ):
-            return True
-    return False
+    """Does the git repo at the root ignore settings.local.json?"""
+    f = root / ".gitignore"
+    return f.is_file() and "settings.local.json" in f.read_text(
+        encoding="utf-8", errors="replace")
+
+
+def obsidian_sync_enabled(root: Path):
+    """True/False from .obsidian/core-plugins.json, None if it can't be read.
+    Obsidian writes either {"sync": true, ...} or a list of enabled plugin ids."""
+    path = root / ".obsidian" / "core-plugins.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if isinstance(data, dict):
+        return bool(data.get("sync"))
+    if isinstance(data, list):
+        return "sync" in data
+    return None
+
+
+def sync_check(root: Path):
+    """(level, label, detail) for whether .claude/settings.local.json stays local.
+    Only a .git folder means git; a stray .gitignore proves nothing (#6a)."""
+    if (root / ".git").exists():
+        if sync_excluded(root):
+            return OK, "settings.local.json is excluded from sync", ".gitignore lists it"
+        return (BAD, "settings.local.json is NOT excluded from sync",
+                "the vault is a git repo and .gitignore does not list it; if it syncs, the "
+                "other machine inherits this machine's memory path")
+    if obsidian_sync_enabled(root):
+        return (OK, "Obsidian Sync: .claude/ is not synced",
+                "Obsidian Sync skips dot-folders other than .obsidian/ (documented "
+                "behaviour, not checkable from here)")
+    return (WARN, "sync tool unknown: cannot tell whether .claude/ stays local",
+            "not a git repo and Obsidian Sync is off; if another tool syncs the vault, "
+            "exclude .claude/settings.local.json from it")
+
+
+def load_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) or {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def server_names(data) -> set:
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    return set(servers) if isinstance(servers, dict) else set()
+
+
+def mcp_leaks(root: Path, home: Path):
+    """[(level, label, detail)]: scope MCP servers outside their domain (ADR-VAULT-0004).
+    Scope servers are the names in any projects/<domain>/.mcp.json. Names only;
+    server config can carry credentials and is never printed."""
+    out = []
+    projects = root / "projects"
+    owners = {}
+    if projects.is_dir():
+        for domain in sorted(p for p in projects.iterdir()
+                             if p.is_dir() and not p.name.startswith(".")):
+            for name in server_names(load_json(domain / ".mcp.json")):
+                owners.setdefault(name, []).append(domain.name)
+
+    def owned(names):
+        return ", ".join(f"{n} ({'/'.join(owners[n])})" for n in sorted(names))
+
+    claude_json = load_json(home / ".claude.json")
+    places = [("user level (~/.claude.json)", server_names(claude_json)),
+              ("user settings (~/.claude/settings.json)",
+               server_names(load_json(home / ".claude" / "settings.json"))),
+              ("Gemini CLI user settings (~/.gemini/settings.json)",
+               server_names(load_json(home / ".gemini" / "settings.json")))]
+    for place, names in places:
+        leaked = names & set(owners)
+        if leaked:
+            out.append((WARN, f"scope MCP servers at {place}",
+                        f"{owned(leaked)} load in every scope; keep them only in the "
+                        "domain .mcp.json"))
+    root_entry = set()
+    for key, entry in (claude_json.get("projects") or {}).items():
+        try:
+            same = Path(key).expanduser().resolve() == root.resolve()
+        except OSError:
+            same = False
+        if same and isinstance(entry, dict):
+            root_entry |= server_names(entry)
+    root_mcp = server_names(load_json(root / ".mcp.json"))
+    for place, names in (("the vault root's local scope (~/.claude.json projects)",
+                          root_entry),
+                         ("the vault root's .mcp.json", root_mcp)):
+        if names:
+            mine = names & set(owners)
+            other = names - set(owners)
+            detail = "; ".join(filter(None, [
+                f"scope servers {owned(mine)}" if mine else "",
+                f"other servers {', '.join(sorted(other))}" if other else ""]))
+            out.append((WARN, f"MCP servers attached to {place}",
+                        f"{detail} -- vault-root sessions are upkeep only; move them to a "
+                        "domain fragment"))
+    if not out:
+        out.append((OK, "no scope MCP servers at user level or the vault root", ""))
+    return out
+
+
+SKIP_WALK = {".git", "node_modules", ".venv", "venv", "__pycache__", ".obsidian"}
+
+
+def nested_config(root: Path):
+    """Paths of .claude/ folders or .mcp.json files below domain level (ADR-VAULT-0004)."""
+    projects = root / "projects"
+    found = []
+    if not projects.is_dir():
+        return found
+    for dirpath, dirnames, filenames in os.walk(projects):
+        here = Path(dirpath)
+        depth = len(here.relative_to(projects).parts)
+        if depth >= 2:
+            if ".claude" in dirnames:
+                found.append(here / ".claude")
+            if ".mcp.json" in filenames:
+                found.append(here / ".mcp.json")
+        dirnames[:] = [d for d in dirnames if d not in SKIP_WALK and d != ".claude"
+                       and not (depth == 1 and d == "memories")]
+    return sorted(found)
 
 
 def main() -> int:
@@ -401,19 +527,18 @@ def main() -> int:
         report.add(WARN, "BBB_SETUP_SOURCE not set",
                    "set this once the skill is published to git")
 
-    if (root / ".git").exists() or (root / ".gitignore").exists():
-        if sync_excluded(root):
-            report.add(OK, "settings.local.json is excluded from sync")
-        else:
-            report.add(
-                BAD,
-                "settings.local.json is NOT excluded from sync",
-                "if it syncs, the other machine inherits this machine's memory path",
-            )
+    report.add(*sync_check(root))
+
+    for level, label, detail in mcp_leaks(root, Path.home()):
+        report.add(level, label, detail)
+
+    nested = nested_config(root)
+    if nested:
+        report.add(WARN, f"{len(nested)} .claude/ or .mcp.json below domain level",
+                   "; ".join(str(p.relative_to(root)) for p in nested)
+                   + " -- scope config lives only at projects/<domain>/ (ADR-VAULT-0004)")
     else:
-        report.add(OK, "not a git repo: .claude/ is assumed local",
-                   "Obsidian Sync skips dot-folders other than .obsidian/ (documented "
-                   "behaviour; not checkable from here)")
+        report.add(OK, "no .claude/ or .mcp.json below domain level")
 
     result["machine_registered"] = registered
 

@@ -210,6 +210,7 @@ def main():
     print("\nverify_setup (seed file, hostname registry, per-scope memory)")
     scenario_verify_setup()
     scenario_verify_seed()
+    scenario_verify_scope_config()
     print("\nsync conflict copies (one shared pattern list)")
     scenario_conflicts()
     print("\nscope folder names (rejected, never stripped)")
@@ -515,8 +516,8 @@ def scenario_verify_setup():
         check("no per-scope memory is a warning",
               "audacy: no per-scope autoMemoryDirectory" in o, o)
         check("root auto-memory still on is a warning", "root auto-memory is still on" in o, o)
-        check("non-git vault: settings assumed local, not BAD",
-              "not a git repo" in o and "NOT excluded" not in o, o)
+        check("non-git vault, no Obsidian Sync: sync tool unknown is a warning, not BAD",
+              "sync tool unknown" in o and "NOT excluded" not in o, o)
 
         mach = vault / "machines" / "machines.md"
         mach.write_text(mach.read_text().replace(f"Hostname: {HOST}", "Hostname: some-other-mac"))
@@ -547,12 +548,22 @@ def scenario_verify_setup():
         check("correct per-scope buffer is ok", "audacy: memory at projects/audacy/memories" in o, o)
         check("per-scope buffer pointing at another scope is a warning",
               "personal: autoMemoryDirectory points elsewhere" in o, o)
-        check("machine path in synced settings.json is a warning",
-              "personal: autoMemoryDirectory in synced settings.json" in o, o)
+        check("autoMemoryDirectory in settings.json warns that Claude Code ignores it",
+              "personal: autoMemoryDirectory in settings.json" in o
+              and "ignores autoMemoryDirectory in project settings.json" in o, o)
         write(vault / ".gitignore", "*.tmp\n")
+        r = run("verify_setup.py", vault, env=env)
+        check("a stray .gitignore without .git is not treated as git (#6a)",
+              "NOT excluded" not in r.stdout and "excluded from sync" not in r.stdout
+              and "sync tool unknown" in r.stdout, r.stdout)
+        (vault / ".git").mkdir()
         r = run("verify_setup.py", vault, env=env)
         check("git vault without the settings exclusion is BAD",
               "NOT excluded from sync" in r.stdout and r.returncode != 0, r.stdout)
+        write(vault / ".gitignore", ".claude/settings.local.json\n")
+        r = run("verify_setup.py", vault, env=env)
+        check("git vault whose .gitignore lists settings.local.json is ok",
+              "settings.local.json is excluded from sync" in r.stdout, r.stdout)
 
 
 def scenario_verify_seed():
@@ -629,6 +640,78 @@ def scenario_verify_seed():
                 os.environ["BBB_SEED_FILE"] = saved
         check("read_seed keeps only BBB_* keys",
               got == {"BBB_MACHINE_ID": "box", "BBB_VAULT_ID": "v"}, got)
+
+
+def scenario_verify_scope_config():
+    """verify_setup: Obsidian Sync detection, scope MCP leaks and nested config (#6)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "v"
+        make_per_scope(vault)
+        write(vault / "AGENTS.md", "# agents\n")
+        write(vault / "CLAUDE.md", "@AGENTS.md\n")
+        home = Path(tmp) / "home"
+        home.mkdir()
+        seed = Path(tmp) / "env"
+        seed.write_text(f"BBB_VAULT_ROOT='{vault}'\nBBB_MACHINE_ID='test-box'\n")
+        env = test_env(BBB_SEED_FILE=seed, HOME=home, USERPROFILE=home)
+
+        def out():
+            return run("verify_setup.py", vault, env=env).stdout
+
+        for label, plugins in (("dict", {"sync": True, "graph": True}),
+                               ("list", ["graph", "sync"])):
+            write(vault / ".obsidian" / "core-plugins.json", json.dumps(plugins))
+            o = out()
+            check(f"Obsidian Sync on ({label} core-plugins.json) is ok",
+                  "Obsidian Sync: .claude/ is not synced" in o and "sync tool unknown" not in o, o)
+        write(vault / ".obsidian" / "core-plugins.json", json.dumps({"sync": False}))
+        check("Obsidian Sync off and no git is a warning", "sync tool unknown" in out())
+
+        o = out()
+        check("known-good: no MCP anywhere is ok",
+              "no scope MCP servers at user level or the vault root" in o, o)
+
+        secret = "sk-test-DO-NOT-PRINT"
+        write(vault / "projects" / "audacy" / ".mcp.json",
+              json.dumps({"mcpServers": {"wiz": {"command": "x"}, "cyera": {"command": "y"}}}))
+        write(home / ".claude.json", json.dumps({
+            "mcpServers": {"wiz": {"env": {"TOKEN": secret}}, "pencil": {"command": "p"}},
+            "projects": {str(vault): {"mcpServers": {"cyera": {"env": {"K": secret}}}}}}))
+        o = out()
+        check("known-bad: a domain's server at user level is a warning naming its scope",
+              "scope MCP servers at user level" in o and "wiz (audacy)" in o, o)
+        check("known-good: a user-level server no domain declares is not flagged",
+              "pencil" not in o, o)
+        check("known-bad: a domain's server in the vault root's local scope is a warning",
+              "the vault root's local scope" in o and "cyera (audacy)" in o, o)
+        check("MCP server config values are never printed", secret not in o, o)
+
+        write(vault / ".mcp.json", json.dumps({"mcpServers": {"datagrail": {}}}))
+        o = out()
+        check("known-bad: any server in the vault root's .mcp.json is a warning",
+              "the vault root's .mcp.json" in o and "datagrail" in o, o)
+        (vault / ".mcp.json").unlink()
+        (home / ".claude.json").unlink()
+        write(home / ".gemini" / "settings.json", json.dumps({"mcpServers": {"wiz": {}}}))
+        check("known-bad: a domain's server in Gemini CLI user settings is a warning",
+              "Gemini CLI user settings" in out())
+        (home / ".gemini" / "settings.json").unlink()
+
+        write(vault / "projects" / "audacy" / ".claude" / "settings.json", "{}")
+        write(vault / "projects" / "audacy" / "memories" / "test-box" / "MEMORY.md", "x\n")
+        o = out()
+        check("known-good: domain-level .claude/ and .mcp.json are not nested config",
+              "no .claude/ or .mcp.json below domain level" in o, o)
+        write(vault / "projects" / "audacy" / "jit-access" / ".claude" / "settings.json", "{}")
+        write(vault / "projects" / "audacy" / "jit-access" / "sub" / ".mcp.json", "{}")
+        write(vault / "projects" / "audacy" / "repo" / "node_modules" / "x" / ".claude" / "a",
+              "")
+        o = out()
+        check("known-bad: .claude/ and .mcp.json below domain level are warned",
+              "2 .claude/ or .mcp.json below domain level" in o
+              and "projects/audacy/jit-access/.claude" in o
+              and "projects/audacy/jit-access/sub/.mcp.json" in o, o)
+        check("node_modules is not walked", "node_modules" not in o, o)
 
 
 def scenario_conflicts():
