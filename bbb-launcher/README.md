@@ -106,6 +106,22 @@ let the root `.claude/settings.local.json` `env` fill only `BBB_*` keys the seed
 leaves unset; where the two disagree the seed wins, with a warning.
 `verify_setup.py` resolves the seed path the same way.
 
+## Windows pre-flight
+
+Before the first `bbb` launch on a Windows machine (`prove-desktop-win`), from
+the bbb-skills clone:
+
+1. `python run_tests.py` exits 0. `test_windows_preflight.py` then has checked,
+   on the real machine, that Git Bash's `$HOME` is Python's `%USERPROFILE%`. If
+   it fails, the sh `bbb` and `bbb.py` would read two different seeds: set
+   `BBB_SEED_FILE` for both, or use `bbb.py` only.
+2. `python bbb-launcher/bbb.py install <vault-root>`, open a new terminal, and
+   check that `bbb` resolves (the user PATH was just updated).
+3. Canary for the absolute deny rules (`//c/...`): in a `bbb prove` session,
+   ask for an Edit of `<vault-root>/decisions/canary.md`. It must be **denied**.
+   If it is allowed, the deny rules are not matching on this machine; stop and
+   report it, and don't distill from this machine until it is fixed.
+
 ## Trust each domain once (required)
 
 `bbb install` is not enough on its own. Claude Code **silently ignores

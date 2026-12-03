@@ -5,7 +5,8 @@
     python run_tests.py -v      # full output of every suite
 
 Suites: bbb-vault-setup (frontmatter, integration, CLI<->docs contract),
-bbb-launcher, twss (hook, installer), plus `sh -n` on the POSIX launcher where a
+bbb-launcher, twss (hook, installer), Windows pre-flight (seed, lock and
+liveness paths; real checks when run on Windows), plus `sh -n` on the POSIX launcher where a
 POSIX sh exists. Plain python, no dependencies; works on macOS, Linux and Windows.
 Run it after changing any script or any doc that quotes a command, and once on a
 new machine to prove the environment. Exit 0 only when everything passed.
@@ -25,6 +26,7 @@ SUITES = [
     "bbb-launcher/test_bbb.py",
     "twss/test_twss.py",
     "twss/test_install.py",
+    "test_windows_preflight.py",
 ]
 SH_SYNTAX = ["bbb-launcher/bbb"]
 

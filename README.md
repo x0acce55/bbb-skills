@@ -19,6 +19,12 @@ Two entries are more than skill folders:
 contract, launcher, twss) plus `sh -n` on the POSIX launcher, and exits 0 only
 when all pass. Run it after any change, and once on each new machine.
 
+`test_windows_preflight.py` (part of that run) pins the paths and process checks
+that differ on Windows: seed path, distill-lock path, and lock liveness. On
+macOS/Linux it monkeypatches them; on Windows it also checks for real that Git
+Bash's `$HOME` and Python's `%USERPROFILE%` agree, so `bbb` and `bbb.py` read one
+seed. See bbb-launcher/README.md, *Windows pre-flight*.
+
 ## Install on a machine
 
 Clone, then copy each skill folder into the machine's skills directory:
