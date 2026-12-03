@@ -13,6 +13,12 @@ Two entries are more than skill folders:
   (`paid-settings.json` + `claude-paid`/`fable` shims). Install per its README;
   never merge its apiKeyHelper into main settings.
 
+## Test
+
+`python run_tests.py` runs every suite in the repo (vault-setup, CLI-docs
+contract, launcher, twss) plus `sh -n` on the POSIX launcher, and exits 0 only
+when all pass. Run it after any change, and once on each new machine.
+
 ## Install on a machine
 
 Clone, then copy each skill folder into the machine's skills directory:

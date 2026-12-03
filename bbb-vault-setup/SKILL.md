@@ -389,10 +389,14 @@ to a convention still in flux breaks every time the convention moves.
 - `scripts/memlock.py` — the local distillation lock
 - `scripts/adr_ids.py` — ADR ID parsing and the per-scope ledgers, shared by the others
 - `scripts/test_frontmatter.py`, `scripts/test_build_index.py` — this skill's test
-  suites (the second also covers `check_vault`, `verify_setup` and `memlock`); plain
-  python, no dependencies. Run both after changing any script, along with
-  `bbb-launcher/test_bbb.py` and `twss/test_twss.py` / `twss/test_install.py` in the
-  bbb-skills repo, and once on any new machine to prove the environment: the
-  frontmatter tests pin the parser to what Obsidian's Properties UI actually writes
-  (block-style lists), which is the bug class that silently emptied ADR
-  back-references before it was caught.
+  suites (the second also covers `check_vault`, `verify_setup`, `memlock` and
+  `adr_ids`); plain python, no dependencies. The frontmatter tests pin the parser to
+  what Obsidian's Properties UI actually writes (block-style lists), which is the bug
+  class that silently emptied ADR back-references before it was caught.
+- `scripts/test_cli_docs.py` — the CLI contract: every `python ….py` command quoted in
+  this repo's docs, and in each script's own usage text, must parse against that
+  script's real arguments. Documented commands drifted from the code once already.
+- Run everything with `python run_tests.py` at the root of the bbb-skills repo (all
+  suites above plus `bbb-launcher` and `twss`, and `sh -n` on the POSIX launcher) after
+  changing any script or any doc that quotes a command, and once on any new machine to
+  prove the environment. It exits 0 only when everything passed.
