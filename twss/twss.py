@@ -25,6 +25,14 @@ Silence is the designed decline, which makes a broken twss and a declining twss
 look identical from outside — the expensive failure in ADR-0038. Every decline
 therefore names its branch in the log while still printing nothing.
 
+Housekeeping (outside the vault, under backup_dir()): when twss-log.txt grows past
+TWSS_LOG_MAX_BYTES (default 1 MiB) the next log() moves it to
+<backup_dir>/logs/twss-log-<timestamp>.log and starts a fresh one; the newest
+TWSS_LOG_KEEP (default 20) archives are kept -- the log is audit evidence, so it is
+pruned by count only. Queue backups older than TWSS_BACKUP_MAX_AGE_DAYS (default 90)
+or beyond the newest TWSS_BACKUP_MAX_COUNT (default 200) are pruned. Files twss
+creates are 0600 and its directories 0700 (a no-op on Windows).
+
 Cross-platform: stdlib only; run with python3 (macOS/Linux) or python (Windows).
 """
 
@@ -39,6 +47,19 @@ import time
 from pathlib import Path
 
 TTL_SECONDS = int(os.environ.get("TWSS_TTL_SECONDS", "1800"))  # default 30 min
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+LOG_MAX_BYTES = _env_int("TWSS_LOG_MAX_BYTES", 1024 * 1024)
+LOG_KEEP = _env_int("TWSS_LOG_KEEP", 20)
+BACKUP_MAX_AGE_DAYS = _env_int("TWSS_BACKUP_MAX_AGE_DAYS", 90)
+BACKUP_MAX_COUNT = _env_int("TWSS_BACKUP_MAX_COUNT", 200)
 
 
 def resolve_root():
@@ -222,6 +243,42 @@ def backup_dir():
     return base / f"{slug}-{root_tag}"
 
 
+def _private_dir(path):
+    path.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def _write_private(dest, data):
+    """Create dest with mode 0600 (umask cannot widen it) and write bytes."""
+    fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    try:
+        os.chmod(dest, 0o600)
+    except OSError:
+        pass
+
+
+def prune(folder, pattern, keep, max_age_days=None):
+    """Delete the oldest files matching pattern beyond `keep`, and any older than
+    max_age_days. Returns the removed paths. Never raises."""
+    removed = []
+    try:
+        files = sorted(folder.glob(pattern), key=lambda f: f.stat().st_mtime, reverse=True)
+        cutoff = time.time() - max_age_days * 86400 if max_age_days else None
+        for i, f in enumerate(files):
+            if i >= max(keep, 0) or (cutoff and f.stat().st_mtime < cutoff):
+                f.unlink()
+                removed.append(f)
+    except Exception:
+        pass
+    return removed
+
+
 def backup_queue(qbytes=None):
     """Archive the current queue under ~/.cache/bbb/twss/ (never in the vault).
 
@@ -233,19 +290,56 @@ def backup_queue(qbytes=None):
                 return None
             qbytes = QUEUE.read_bytes()
         qhash = queue_hash(qbytes)
-        dest_dir = backup_dir()
-        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_dir = _private_dir(backup_dir())
         dest = dest_dir / f"{time.strftime('%Y%m%d')}-{qhash[:12]}.txt"
         if not dest.exists():
-            dest.write_bytes(qbytes)
+            _write_private(dest, qbytes)
+        prune(dest_dir, "*.txt", BACKUP_MAX_COUNT, BACKUP_MAX_AGE_DAYS)
+        return dest if dest.exists() else None
+    except Exception:
+        return None
+
+
+def rotate_log():
+    """Move an oversized log out of the vault. Returns the archive Path or None.
+
+    The rename is atomic within .claude/, so when two hooks race only one wins;
+    the loser sees no file and simply appends to the fresh log.
+    """
+    try:
+        if LOG_MAX_BYTES <= 0 or LOG.stat().st_size < LOG_MAX_BYTES:
+            return None
+        stamp = time.strftime("%Y%m%dT%H%M%S")
+        side = LOG.with_name(f"{LOG.name}.rotating-{os.getpid()}")
+        os.replace(LOG, side)
+    except Exception:
+        return None
+    try:
+        logs = _private_dir(backup_dir() / "logs")
+        dest = logs / f"twss-log-{stamp}.log"
+        n = 1
+        while dest.exists():
+            dest = logs / f"twss-log-{stamp}-{n}.log"
+            n += 1
+        _write_private(dest, side.read_bytes())
+        side.unlink()
+        prune(logs, "twss-log-*.log", LOG_KEEP)
         return dest
     except Exception:
+        # Archiving failed: put the bytes back rather than lose audit evidence.
+        try:
+            if not LOG.exists():
+                os.replace(side, LOG)
+        except Exception:
+            pass
         return None
 
 
 def log(msg):
     try:
-        with open(LOG, "a", encoding="utf-8") as f:
+        rotate_log()
+        fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
             f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {_one_line(msg)}\n")
     except Exception:
         pass  # logging must never break a decision path

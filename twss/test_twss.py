@@ -284,5 +284,71 @@ vault_leaks = [p for p in root.rglob("*") if "backup" in p.name or p.name.endswi
 check("(j) approve/backup/clear never create backup files inside the vault root",
       not vault_leaks and not queue_path(root).exists())
 
+# (k) housekeeping (#9): log rotation out of the vault, backup pruning, modes
+kdir = Path(tempfile.mkdtemp(prefix="twss-k-"))
+kenv = {"TWSS_BACKUP_DIR": str(kdir), "TWSS_LOG_MAX_BYTES": "2048", "TWSS_LOG_KEEP": "2"}
+root = fresh_root(QUEUE)
+run("approve", root, env_extra=kenv)
+logf = root / ".claude" / "twss-log.txt"
+evidence = "x" * 3000
+with open(logf, "a", encoding="utf-8") as f:
+    f.write(f"2026-01-01T00:00:00 AUDIT {evidence}\n")
+hook(root, "echo not-queued-1", env_extra=kenv)
+archives = sorted(kdir.rglob("twss-log-*.log"))
+check("(k) an oversized log is moved to <backup_dir>/logs/ on the next write",
+      len(archives) == 1 and archives[0].parent.name == "logs"
+      and evidence in archives[0].read_text(encoding="utf-8"))
+check("(k) the live log restarts small and keeps logging",
+      logf.stat().st_size < 2048 and "DECLINE no-match" in log_text(root))
+check("(k) rotation never leaves an archive or side file inside the vault",
+      not [q for q in root.rglob("*") if ".rotating-" in q.name or q.suffix == ".log"])
+check("(k) under the limit, nothing rotates",
+      len(list(kdir.rglob("twss-log-*.log"))) == 1)
+for i in range(3):
+    with open(logf, "a", encoding="utf-8") as f:
+        f.write("y" * 3000 + "\n")
+    hook(root, f"echo not-queued-{i + 2}", env_extra=kenv)
+    time.sleep(1.05)  # distinct timestamps and mtimes
+logs_now = sorted(kdir.rglob("twss-log-*.log"))
+check("(k) only the newest TWSS_LOG_KEEP log archives are kept",
+      len(logs_now) == 2 and evidence not in "".join(
+          q.read_text(encoding="utf-8") for q in logs_now))
+if os.name != "nt":
+    check("(k) log archives and the live log are mode 0600",
+          all((q.stat().st_mode & 0o777) == 0o600 for q in logs_now)
+          and (logf.stat().st_mode & 0o777) == 0o600)
+    fresh = fresh_root(QUEUE)
+    hook(fresh, "echo nope", env_extra=kenv)
+    flog = fresh / ".claude" / "twss-log.txt"
+    check("(k) a newly created log is mode 0600",
+          flog.exists() and (flog.stat().st_mode & 0o777) == 0o600)
+
+pdir = Path(tempfile.mkdtemp(prefix="twss-prune-"))
+penv = {"TWSS_BACKUP_DIR": str(pdir), "TWSS_BACKUP_MAX_COUNT": "3",
+        "TWSS_BACKUP_MAX_AGE_DAYS": "30"}
+root = fresh_root(QUEUE)
+run("backup", root, env_extra=penv)
+bdir_root = next(pdir.iterdir())
+old = bdir_root / "20200101-aaaaaaaaaaaa.txt"
+old.write_text("old queue\n", encoding="utf-8")
+os.utime(old, (time.time() - 40 * 86400,) * 2)
+recent = []
+for i in range(4):
+    r = bdir_root / f"20261201-{i:012d}.txt"
+    r.write_text(f"queue {i}\n", encoding="utf-8")
+    os.utime(r, (time.time() - (10 - i) * 60,) * 2)
+    recent.append(r)
+p_b = run("backup", root, env_extra=penv)
+left = sorted(q.name for q in bdir_root.glob("*.txt"))
+check("(k) queue backups older than TWSS_BACKUP_MAX_AGE_DAYS are pruned", not old.exists())
+check("(k) queue backups beyond TWSS_BACKUP_MAX_COUNT are pruned, newest kept",
+      len(left) == 3 and not recent[0].exists() and not recent[1].exists()
+      and p_b.returncode == 0)
+if os.name != "nt":
+    newest = max(bdir_root.glob("*.txt"), key=lambda q: q.stat().st_mtime)
+    check("(k) a queue backup is mode 0600 in a 0700 folder",
+          (newest.stat().st_mode & 0o777) == 0o600
+          and (bdir_root.stat().st_mode & 0o777) == 0o700)
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

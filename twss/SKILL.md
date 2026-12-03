@@ -157,6 +157,14 @@ left unspecified it drifts, and it did drift, silently, for days.
   no `.bak` files at the vault root or inside any domain folder). `twss approve`,
   `twss clear`, and `twss backup` archive copies to `~/.cache/bbb/twss/`
   (override with `TWSS_BACKUP_DIR`) outside Obsidian Sync.
+- **Housekeeping is automatic and stays outside the vault.** Past
+  `TWSS_LOG_MAX_BYTES` (default 1 MiB) the next log write moves
+  `.claude/twss-log.txt` to `<backup dir>/logs/twss-log-<timestamp>.log`; the
+  newest `TWSS_LOG_KEEP` (default 20) archives are kept, pruned by count only
+  because the log is audit evidence. Queue backups older than
+  `TWSS_BACKUP_MAX_AGE_DAYS` (90) or beyond the newest `TWSS_BACKUP_MAX_COUNT`
+  (200) are pruned. Logs and backups are created 0600 in 0700 folders. Search
+  the archives too when auditing a window older than the live log.
 - **When twss "stops working", run `twss status` before theorising.** A decline
   prints nothing by design, so every cause looks identical from the outside —
   that is the failure ADR-0038 was written about. `status` names the resolved
