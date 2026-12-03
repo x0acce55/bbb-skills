@@ -1,36 +1,65 @@
 #!/usr/bin/env python3
-"""Advisory lock over the BBB vault's shared files, held during distillation.
+"""Local distillation lock: one distill at a time on this machine (ADR-VAULT-0003).
 
-This lock is advisory and cannot provide true mutual exclusion across machines that
-reach the vault through a sync layer -- the lockfile is subject to the same propagation
-delay as the files it protects. See references/memory-protocol.md. It narrows the race
-and leaves an attributable record; it does not close the race.
+The lock is a file outside the vault, ~/.cache/bbb/distill.lock, created with
+O_CREAT|O_EXCL so that exactly one session can create it. It never syncs. It
+records the holding session, the agent process's PID, the scope and a heartbeat.
+
+Across machines there is no lock: a scope is distilled from its home machine
+(machines/machines.md), and any other machine announces itself with a `start`
+line in that scope's distill-log.md first. This script does not touch the vault.
 
 Usage:
-    python memlock.py <vault> status
-    python memlock.py <vault> acquire  --machine <id> [--operation distill] [--ttl 900]
-    python memlock.py <vault> heartbeat --machine <id>
-    python memlock.py <vault> release   --machine <id>
-    python memlock.py <vault> break --force
+    python memlock.py status
+    python memlock.py acquire   --scope <domain|vault> [--session ID] [--pid N] [--ttl 900]
+    python memlock.py heartbeat [--session ID]
+    python memlock.py release   [--session ID] [--force]
+    python memlock.py break --force
+
+--session defaults to $BBB_SESSION_ID, $CLAUDE_CODE_SESSION_ID or
+$ANTIGRAVITY_CONVERSATION_ID, so an agent normally passes only --scope.
+--pid defaults to the nearest ancestor process that is not a shell -- the
+agent itself, which outlives this command. A vault path given before the
+command (the old `memlock.py <vault> acquire ...` form) is accepted and ignored,
+as is --machine.
+
+Stale: a lock whose PID is dead is reclaimed. With no PID recorded, a lock
+whose heartbeat is older than its TTL is reclaimed. A live PID older than
+--max-age (default 4h) is treated as a recycled PID and reclaimed too.
+
+Lock file location: $BBB_DISTILL_LOCK, else $XDG_CACHE_HOME/bbb/distill.lock,
+else ~/.cache/bbb/distill.lock (on Windows, %USERPROFILE%\\.cache\\bbb\\...).
 
 Exit codes:
     0  success
     1  usage or filesystem error
-    3  lock is held by another machine
+    3  lock is held by another live session
 """
 
 import argparse
 import json
 import os
 import platform
+import subprocess
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-LOCK_NAME = ".lock.json"
-DEFAULT_TTL = 900          # 15 minutes
-CONFIRM_DELAY = 3.0        # seconds to wait before confirming we still hold it
+DEFAULT_TTL = 900               # seconds, used only when no PID is recorded
+DEFAULT_MAX_AGE = 4 * 3600      # a live PID holding longer than this is presumed recycled
+SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh", "csh", "env", "timeout",
+          "python", "python3", "pwsh", "powershell", "cmd", "nohup", "sudo", "uv"}
+SESSION_VARS = ("BBB_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID")
+COMMANDS = {"status", "acquire", "heartbeat", "release", "break"}
+
+
+def lock_file() -> Path:
+    explicit = os.environ.get("BBB_DISTILL_LOCK")
+    if explicit:
+        return Path(explicit).expanduser()
+    cache = os.environ.get("XDG_CACHE_HOME")
+    base = Path(cache).expanduser() if cache else Path.home() / ".cache"
+    return base / "bbb" / "distill.lock"
 
 
 def now():
@@ -43,193 +72,307 @@ def iso(dt):
 
 def parse_iso(value):
     try:
-        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(
-            tzinfo=timezone.utc
-        )
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     except (ValueError, TypeError):
         return None
 
 
-def lock_path(vault: Path) -> Path:
-    return vault / "memories" / LOCK_NAME
+def pid_alive(pid) -> bool:
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # os.kill(pid, 0) would *terminate* the process on Windows.
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        kernel32.CloseHandle(handle)
+        return bool(ok) and code.value == 259  # STILL_ACTIVE
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
-def read_lock(vault: Path):
-    path = lock_path(vault)
+def agent_pid():
+    """The nearest ancestor that is not a shell: the agent that runs this command.
+
+    This script exits as soon as it has taken the lock, and agents run each
+    command in a fresh shell, so neither our own PID nor our parent's says
+    anything about whether the session is still alive.
+    """
+    if os.name == "nt":
+        return os.getppid()
+    pid = os.getppid()
+    for _ in range(12):
+        try:
+            out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                                 capture_output=True, text=True, timeout=5).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if not out:
+            return None
+        ppid, _, comm = out.partition(" ")
+        name = Path(comm.strip()).name.lstrip("-").lower()
+        if name not in SHELLS:
+            return pid
+        try:
+            pid = int(ppid)
+        except ValueError:
+            return None
+        if pid <= 1:
+            return None
+    return None
+
+
+def default_session():
+    for var in SESSION_VARS:
+        value = os.environ.get(var)
+        if value:
+            return value
+    return None
+
+
+def read_lock():
+    path = lock_file()
     if not path.exists():
         return None
     try:
         return json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError):
-        # A corrupt lock is worse than none: report it as held by "unknown" so a
-        # human decides, rather than silently steamrolling it.
-        return {"machine": "unknown", "corrupt": True}
+        # Corrupt: report it as held so a human decides, rather than steamrolling it.
+        return {"session": "unknown", "corrupt": True}
 
 
-def is_stale(lock) -> bool:
+def stale_reason(lock, max_age=DEFAULT_MAX_AGE):
+    """Why this lock may be reclaimed, or None if its holder may still be alive."""
     if lock.get("corrupt"):
-        return False
-    beat = parse_iso(lock.get("heartbeat") or lock.get("acquired"))
+        return None
+    acquired = parse_iso(lock.get("acquired"))
+    beat = parse_iso(lock.get("heartbeat")) or acquired
+    pid = lock.get("pid")
+    if pid:
+        if not pid_alive(pid):
+            return f"pid {pid} is not running"
+        if acquired and (now() - acquired).total_seconds() > max_age:
+            return f"held for over {max_age // 3600}h (pid {pid} presumed recycled)"
+        return None
     if beat is None:
-        return True
+        return "no pid and no timestamp"
     ttl = int(lock.get("ttl_seconds", DEFAULT_TTL))
-    return (now() - beat).total_seconds() > ttl
+    age = (now() - beat).total_seconds()
+    if age > ttl:
+        return f"no pid, heartbeat {int(age)}s old (ttl {ttl}s)"
+    return None
 
 
 def describe(lock) -> str:
     if lock.get("corrupt"):
-        return "lock file is present but unreadable"
-    age = ""
+        return f"lock file {lock_file()} is present but unreadable"
     beat = parse_iso(lock.get("heartbeat") or lock.get("acquired"))
-    if beat:
-        age = f", last heartbeat {int((now() - beat).total_seconds())}s ago"
-    return (
-        f"held by {lock.get('machine', '?')} "
-        f"(pid {lock.get('pid', '?')}, {lock.get('operation', 'unspecified')})"
-        f"{age}"
-    )
+    age = f", last heartbeat {int((now() - beat).total_seconds())}s ago" if beat else ""
+    return (f"held by session {lock.get('session', '?')} for scope "
+            f"{lock.get('scope', '?')} (pid {lock.get('pid') or '?'}, "
+            f"{lock.get('operation', 'distill')}){age}")
 
 
-def write_lock(vault: Path, machine: str, operation: str, ttl: int):
-    path = lock_path(vault)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "machine": machine,
+def payload(args):
+    t = iso(now())
+    return {
+        "session": args.session,
+        "scope": args.scope,
+        "pid": args.pid,
+        "machine": os.environ.get("BBB_MACHINE_ID") or args.machine,
         "host": platform.node(),
-        "pid": os.getpid(),
-        "operation": operation,
-        "acquired": iso(now()),
-        "heartbeat": iso(now()),
-        "ttl_seconds": ttl,
+        "operation": args.operation,
+        "acquired": t,
+        "heartbeat": t,
+        "ttl_seconds": args.ttl,
     }
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-    return payload
 
 
-def cmd_status(vault: Path, args) -> int:
-    lock = read_lock(vault)
+def create_exclusive(data) -> bool:
+    """Create the lock atomically. False if it already exists."""
+    path = lock_file()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        return False
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(data, indent=2) + "\n")
+    return True
+
+
+def rewrite(data):
+    """Replace the lock's contents atomically (heartbeat), keeping it present throughout."""
+    path = lock_file()
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+def retire(path: Path) -> bool:
+    """Move a stale lock aside. Only one reclaimer wins the rename."""
+    aside = path.with_name(f"{path.name}.stale-{os.getpid()}")
+    try:
+        os.rename(path, aside)
+    except (FileNotFoundError, OSError):
+        return False
+    try:
+        aside.unlink()
+    except OSError:
+        pass
+    return True
+
+
+def require_session(args):
+    if not args.session:
+        print("no session id: pass --session, or set BBB_SESSION_ID "
+              "(Claude Code sets CLAUDE_CODE_SESSION_ID)", file=sys.stderr)
+        return False
+    return True
+
+
+def cmd_status(args) -> int:
+    lock = read_lock()
     if lock is None:
-        print("unlocked")
+        print(f"unlocked ({lock_file()})")
         return 0
-    state = "STALE" if is_stale(lock) else "held"
+    reason = stale_reason(lock, args.max_age)
+    state = f"STALE ({reason})" if reason else "held"
     print(f"{state}: {describe(lock)}")
     return 0
 
 
-def cmd_acquire(vault: Path, args) -> int:
-    existing = read_lock(vault)
-
-    if existing is not None:
-        if existing.get("machine") == args.machine and not existing.get("corrupt"):
-            write_lock(vault, args.machine, args.operation, args.ttl)
-            print(f"re-acquired (already held by {args.machine})")
+def cmd_acquire(args) -> int:
+    if not require_session(args):
+        return 1
+    if args.pid is None:
+        args.pid = agent_pid()
+    for _attempt in range(2):
+        if create_exclusive(payload(args)):
+            print(f"acquired: session {args.session}, scope {args.scope}, "
+                  f"pid {args.pid or 'unknown'} ({lock_file()})")
             return 0
-        if is_stale(existing):
-            print(f"reclaiming stale lock: {describe(existing)}", file=sys.stderr)
-        else:
+        existing = read_lock()
+        if existing is None:
+            continue                       # released between our two calls; retry
+        if existing.get("session") == args.session and not existing.get("corrupt"):
+            data = dict(existing)
+            data.update(scope=args.scope, heartbeat=iso(now()), pid=args.pid or existing.get("pid"))
+            rewrite(data)
+            print(f"re-acquired (already held by session {args.session})")
+            return 0
+        reason = stale_reason(existing, args.max_age)
+        if not reason:
             print(f"REFUSED: {describe(existing)}", file=sys.stderr)
-            print(
-                "Wait for it to be released, or run 'break --force' if you are "
-                "certain that session is gone.",
-                file=sys.stderr,
-            )
+            print("Wait for it to be released, or run 'break --force' if you are "
+                  "certain that session is gone.", file=sys.stderr)
             return 3
-
-    write_lock(vault, args.machine, args.operation, args.ttl)
-
-    # Confirm we still hold it. If another machine acquired at the same moment and
-    # the writes crossed in sync, one of us will lose here rather than both
-    # proceeding. This narrows the window; it does not close it.
-    if args.confirm_after > 0:
-        time.sleep(args.confirm_after)
-        current = read_lock(vault)
-        if current is None or current.get("machine") != args.machine:
-            holder = describe(current) if current else "lock vanished"
-            print(f"REFUSED after confirmation: {holder}", file=sys.stderr)
-            return 3
-
-    print(f"acquired by {args.machine} for {args.operation} (ttl {args.ttl}s)")
-    return 0
+        print(f"reclaiming stale lock ({reason}): {describe(existing)}", file=sys.stderr)
+        if not retire(lock_file()):
+            continue                       # another session reclaimed it first
+    print(f"REFUSED: lost the race for {lock_file()}", file=sys.stderr)
+    return 3
 
 
-def cmd_heartbeat(vault: Path, args) -> int:
-    lock = read_lock(vault)
+def cmd_heartbeat(args) -> int:
+    lock = read_lock()
     if lock is None:
         print("no lock to refresh", file=sys.stderr)
         return 1
-    if lock.get("machine") != args.machine:
+    if args.session and lock.get("session") != args.session:
         print(f"REFUSED: {describe(lock)}", file=sys.stderr)
         return 3
     lock["heartbeat"] = iso(now())
-    lock_path(vault).write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
+    rewrite(lock)
     print("heartbeat refreshed")
     return 0
 
 
-def cmd_release(vault: Path, args) -> int:
-    lock = read_lock(vault)
+def cmd_release(args) -> int:
+    lock = read_lock()
     if lock is None:
         print("already unlocked")
         return 0
-    if lock.get("machine") != args.machine and not args.force:
+    if not args.force and (not args.session or lock.get("session") != args.session):
         print(f"REFUSED: {describe(lock)}", file=sys.stderr)
-        print("Use 'break --force' to release another machine's lock.", file=sys.stderr)
+        print("Use 'break --force' to release another session's lock.", file=sys.stderr)
         return 3
-    lock_path(vault).unlink()
+    lock_file().unlink()
     print("released")
     return 0
 
 
-def cmd_break(vault: Path, args) -> int:
+def cmd_break(args) -> int:
     if not args.force:
         print("break requires --force", file=sys.stderr)
         return 1
-    lock = read_lock(vault)
+    lock = read_lock()
     if lock is None:
         print("already unlocked")
         return 0
     print(f"breaking lock: {describe(lock)}", file=sys.stderr)
-    lock_path(vault).unlink()
+    lock_file().unlink()
     print("released")
     return 0
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("vault", type=Path)
+def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # Old form: memlock.py <vault> <command> ... -- the vault is no longer needed.
+    if argv and argv[0] not in COMMANDS and not argv[0].startswith("-"):
+        argv = argv[1:]
+
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("status")
+    def common(p):
+        p.add_argument("--session", default=default_session())
+        p.add_argument("--machine", default=None, help="ignored; kept for old callers")
+        p.add_argument("--max-age", type=int, default=DEFAULT_MAX_AGE)
 
+    common(sub.add_parser("status"))
     p = sub.add_parser("acquire")
-    p.add_argument("--machine", required=True)
+    common(p)
+    p.add_argument("--scope", required=True, help="domain folder name, or 'vault'")
+    p.add_argument("--pid", type=int, default=None)
     p.add_argument("--operation", default="distill")
     p.add_argument("--ttl", type=int, default=DEFAULT_TTL)
-    p.add_argument("--confirm-after", type=float, default=CONFIRM_DELAY)
-
-    p = sub.add_parser("heartbeat")
-    p.add_argument("--machine", required=True)
-
+    p.add_argument("--confirm-after", type=float, default=0, help="ignored; O_EXCL is atomic")
+    common(sub.add_parser("heartbeat"))
     p = sub.add_parser("release")
-    p.add_argument("--machine", required=True)
+    common(p)
     p.add_argument("--force", action="store_true")
-
     p = sub.add_parser("break")
+    common(p)
     p.add_argument("--force", action="store_true")
 
-    args = ap.parse_args()
-
-    if not args.vault.is_dir():
-        print(f"Not a directory: {args.vault}", file=sys.stderr)
+    args = ap.parse_args(argv)
+    try:
+        return {
+            "status": cmd_status,
+            "acquire": cmd_acquire,
+            "heartbeat": cmd_heartbeat,
+            "release": cmd_release,
+            "break": cmd_break,
+        }[args.command](args)
+    except OSError as exc:
+        print(f"lock error: {exc}", file=sys.stderr)
         return 1
-
-    return {
-        "status": cmd_status,
-        "acquire": cmd_acquire,
-        "heartbeat": cmd_heartbeat,
-        "release": cmd_release,
-        "break": cmd_break,
-    }[args.command](args.vault, args)
 
 
 if __name__ == "__main__":
