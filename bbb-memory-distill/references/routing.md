@@ -5,61 +5,66 @@
 Distill only from the scope the knowledge belongs to. If you are in a vault-root
 session and learned something about a specific domain (`audacy`, `prove`, `personal`),
 stop and ask the user to relaunch in that scope (`bbb <domain>`) and distill it there.
+A vault-root session does vault upkeep only.
 
 ## The procedure
 
-Ask these in order and stop at the first yes.
+For each item, ask these in order and stop at the first yes.
 
-0. **Is it excluded by ADR-0020 or credential-shaped (G5)?** Keys, tokens, passwords,
-   webhooks, signed URLs, or **any link or ID that grants access on its own**
-   (invitation tokens, Anyone-with-link Drive file IDs)? → Drop on sight and tell the
+1. **Is it excluded by ADR-0020 or credential-shaped (G5)?** Keys, tokens, passwords,
+   webhook or signed URLs, or **any link or ID that grants access on its own**
+   (invitation tokens, Anyone-with-link file IDs)? → Drop on sight and tell the
    user it is still in the session history or memory so they can rotate or scrub it.
    Judge by content, never by filename.
 
-1. **Is it already recorded in `context/`, an ADR, or a project/scope note?** → Drop.
+2. **Is it already recorded in `context/`, an ADR, or a project/scope note?** → Drop.
    Compare against the target note's latest `## YYYY-MM-DD` section (N3), because
    another concurrent session may already have written it.
 
-2. **Has it been superseded?** → Drop, unless it overturned an accepted *decision*, in
+3. **Has it been superseded?** → Drop, unless it overturned an accepted *decision*, in
    which case propose a superseding ADR in the same ledger and set `superseded_by` on
    the old one.
 
-3. **Was a choice made between alternatives where an alternative lost?** → Decision
+4. **Was a choice made between alternatives where an alternative lost?** → Decision
    (`status: proposed` ADR in this scope's ledger, `projects/<domain>/decisions/ADR-<DOMAIN>-NNNN-…`).
    - **Not chosen yet (G3)?** A recommendation or open option that nobody has approved
      is an **Open thread** on the project note, not an ADR.
    - **Nothing lost?** It is a preference or convention, not an ADR.
 
-3b. **Is it a standing rule for every scope — an agent or vault convention (N1)?**
+5. **Is it a standing rule for every scope — an agent or vault convention (N1)?**
    (For example, session naming by folder or vault-wide workflow discipline.) → Propose
    a `VAULT` ADR (`decisions/ADR-VAULT-NNNN-…`) and a root `AGENTS.md` edit, from a
    vault-root session.
 
-4. **Is it true only within one project?** → Append to that project's notes or index.
+6. **Is it true only within one project?** → Append to that project's notes, or to its
+   index's current state and open threads.
    - **No existing note fits (G2)?** Propose a new note in the project folder rather
      than forcing it into an unrelated file.
 
-4b. **Is it true across one scope (domain) but not others — an employer's tooling, a
+7. **Is it true across one scope (domain) but not others — an employer's tooling, a
    client fact?** → Append to a scope note in `projects/<domain>/`.
    - **Scope index already long / over budget (N2)?** Propose a dedicated topic note in
      `projects/<domain>/` rather than growing `<domain>.md`.
    - Never promote domain facts into global `context/`: what one employer's sessions
      taught the agent must not shape another employer's sessions (ADR-0018, ADR-0019).
 
-5. **Is it tied to a date?** → Today's `daily/YYYY-MM-DD.md`: a short `## <topic>`
+8. **Is it tied to a date?** → Today's `daily/YYYY-MM-DD.md`: a short `## <topic>`
    section, or a pointer `- HH:MM [[note]] — <one line> (<session>@<machine>)`
    linking to the note that holds the detail.
+   - **No daily note yet?** Create it with frontmatter `type: daily`, a one-sentence
+     `summary`, `up: "[[daily]]"`, `created` and `updated`, then a `# YYYY-MM-DD`
+     heading, and rebuild the [[daily]] index (`build_index.py`).
 
-6. **Will it still be true in six months, across every scope?** → Propose a `context/`
+9. **Will it still be true in six months, across every scope?** → Propose a `context/`
    change (human confirmation always required).
 
-7. **Otherwise** → Drop. When unsure, drop.
+10. **Otherwise** → Drop. When unsure, drop.
 
 ## Redaction rule (G4 / ADR-0028)
 
-In incident and investigation notes, replace people's names with roles ("the on-call
-engineer", "the vendor's account manager"), not personal names, unless the user
-explicitly asks otherwise.
+In incident and investigation notes, name people by role ("the on-call engineer",
+"the vendor's account manager"), not by name. Use a name only when it adds something
+the role can't, such as who owns a follow-up, or when the user explicitly asks.
 
 ## Context or drop
 

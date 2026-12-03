@@ -4,15 +4,22 @@ description: Build a handover document for the current task, enriched with BBB v
 argument-hint: "What will the next session do? Add 'standalone' if the reader has no vault access."
 ---
 
+> Non-Claude agents: read this skill at `~/.claude/skills/bbb-handover/SKILL.md` (or the path in your machine's block in `machines/machines.md`), and follow it directly.
+
 Produce a handover document that combines two things the stock `handoff` skill
 doesn't: compaction of *this conversation* AND enrichment from the *BBB vault*, so
 the receiving session starts mid-stride instead of rediscovering.
 
-Distill settled facts first (`bbb-memory-distill`) when the session produced durable
-knowledge — a handover is a disposable pointer for work still in flight, not a
-substitute for distillation.
+A handover is a disposable note for work still in flight, given in the chat or saved
+outside the vault. It holds the goal, current state, next step, files touched, open
+questions and your stamp, and no secrets. Write it **after** the settled parts are
+distilled (`bbb-memory-distill`) — it is not a substitute for distillation.
 
 ## 0. When to hand over instead of continuing
+
+Offer a handover (after offering a distill) for anything still in flight when the user
+says they're done or switching task, right after a compaction, when a long session is
+getting slow, before the user switches machines, and whenever the user says *handover*.
 
 Measured on this vault (2026-09-05, 38 working sessions): 57% of all cache-creation
 tokens were the prompt prefix being re-created after an idle gap or a compaction in a
@@ -60,7 +67,8 @@ on why it matters. Standalone: inline the essential content, condensed.
 
 ## 4. Document structure
 
-Open with a compact header carrying your actor stamp (`AGENTS.md` "Who you are"):
+Open with a compact header carrying your actor stamp (defined in `bbb-memory-distill`,
+"Actor stamp"):
 
 ```markdown
 - **Author:** `<machine>/<agent>/<session>` (session = `<launch-folder>-<4hex>`)
@@ -70,14 +78,15 @@ Open with a compact header carrying your actor stamp (`AGENTS.md` "Who you are")
 
 Then include:
 
-1. **Task and current state** — what this is, where it stands, one paragraph.
+1. **Task and current state** — the goal, where it stands, one paragraph.
 2. **Done and verified** — completed work, stated plainly, with paths.
-3. **Next steps** — ordered, concrete, starting with the very next action.
-4. **Vault context** — the "Read these first" list, or the inlined enrichment.
-5. **Settled decisions** — ADR one-liners; do not re-litigate.
-6. **Gotchas and constraints** — the things that bit us or almost did.
-7. **Open questions** — and what each is waiting on.
-8. **Suggested skills** — which skills the next agent should invoke and when.
+3. **Files touched** — every file created, edited or deleted, by path.
+4. **Next steps** — ordered, concrete, starting with the very next action.
+5. **Vault context** — the "Read these first" list, or the inlined enrichment.
+6. **Settled decisions** — ADR one-liners; do not re-litigate.
+7. **Gotchas and constraints** — the things that bit us or almost did.
+8. **Open questions** — and what each is waiting on.
+9. **Suggested skills** — which skills the next agent should invoke and when.
 
 ## 5. Deliver
 
@@ -85,10 +94,12 @@ Write the doc to a scratch file OUTSIDE the vault (the session scratchpad, or th
 task's staging directory if one exists) named `handover-<topic>.md`. Then copy it
 to the clipboard per the `copy-prompt` skill's procedure (`pbcopy < file`, verify
 byte count with `pbpaste | wc -c`) and report both the path and "copied to
-clipboard (N bytes)".
+clipboard (N bytes)". If you can't write a file or reach the clipboard, give the
+handover in the chat instead.
 
 If working in a scope with a memory buffer, append a one-line record to
-`projects/<domain>/memories/<machine-id>/distill-log.md`:
+`projects/<domain>/memories/<machine-id>/distill-log.md` (this machine's folder only),
+in the shared distill-log format:
 
 ```
 - YYYY-MM-DD HH:MM · <machine>/<agent>/<session> · handover · <scope> · <topic> → <handover filename>
