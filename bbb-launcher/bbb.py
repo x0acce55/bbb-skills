@@ -192,6 +192,7 @@ def gen_domain_config(vault: Path, machine: str, domain: str, py: str, dry: bool
     local_path = ddir / ".claude" / "settings.local.json"
     local_cfg = read_json(local_path)
     local_cfg.pop("enableAllProjectMcpServers", None)
+    local_cfg.pop("enabledMcpjsonServers", None)
     local_cfg["autoMemoryEnabled"] = True
     local_cfg["autoMemoryDirectory"] = str(vault / "projects" / domain / "memories" / machine)
     if isinstance(local_cfg.get("permissions"), dict) and "allow" in local_cfg["permissions"]:
@@ -415,6 +416,10 @@ def main(argv=None) -> int:
         if rest and rest[0] == "--ro":
             tier, mode, rest = "read-only", "plan", rest[1:]
         env.pop("BBB_SESSION_DOMAIN", None)
+        print(
+            "root session: vault upkeep only, no memory. Use `bbb <domain>` for scope work.",
+            file=sys.stderr,
+        )
     else:
         launch_dir = vault / "projects" / cmd
         if not launch_dir.is_dir():

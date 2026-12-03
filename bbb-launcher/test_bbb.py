@@ -59,6 +59,7 @@ def make_vault():
             ]
         },
         "enableAllProjectMcpServers": True,
+        "enabledMcpjsonServers": ["northstar-resources-inventory"],
     }, indent=2) + "\n", encoding="utf-8")
     xdg = tmp / "xdg"
     return tmp, vault, xdg
@@ -123,10 +124,11 @@ for runner_name, cmd_prefix in [("bbb (sh)", ["sh", str(BBB_SH)]), ("bbb.py", [s
     check(f"{runner_name}: audacy settings.json has extraKnownMarketplaces + autoMode.soft_deny",
           "audacy-ai-plugins" in au_settings.get("extraKnownMarketplaces", {})
           and len(au_settings.get("autoMode", {}).get("soft_deny", [])) >= 3)
-    check(f"{runner_name}: audacy settings.local.json has per-scope autoMemoryDirectory & scrubs #11",
+    check(f"{runner_name}: audacy settings.local.json has per-scope autoMemoryDirectory & scrubs #11 + stale enabledMcpjsonServers",
           au_local.get("autoMemoryDirectory") == str(vault.resolve() / "projects/audacy/memories/test-box")
           and au_local.get("autoMemoryEnabled") is True
           and "enableAllProjectMcpServers" not in au_local
+          and "enabledMcpjsonServers" not in au_local
           and au_local["permissions"]["allow"] == ["Bash(pbpaste *)"])
     check(f"{runner_name}: audacy-ticket-voice skill copied into projects/audacy/.claude/skills/",
           (vault / "projects/audacy/.claude/skills/audacy-ticket-voice/SKILL.md").is_file())
@@ -139,6 +141,7 @@ for runner_name, cmd_prefix in [("bbb (sh)", ["sh", str(BBB_SH)]), ("bbb.py", [s
               and dl.get("autoMemoryEnabled") is True)
 
     # 3. Launch fallback when root settings.local.json lacks env + BBB_AGENT=claude-code
+    ADMIN_REMINDER = "root session: vault upkeep only, no memory. Use `bbb <domain>` for scope work."
     (vault / ".claude/settings.local.json").write_text('{"autoMemoryEnabled": false}\n', encoding="utf-8")
     if runner_name == "bbb.py":
         lenv = dict(env, BBB_DRY_LAUNCH="1")
@@ -152,6 +155,10 @@ for runner_name, cmd_prefix in [("bbb (sh)", ["sh", str(BBB_SH)]), ("bbb.py", [s
               and data["env"]["BBB_SESSION_DOMAIN"] == "audacy"
               and data["env"]["BBB_SESSION_TIER"] == "read-only"
               and data["cwd"] == str(vault.resolve() / "projects/audacy"))
+        ap = subprocess.run([*cmd_prefix, "admin"], capture_output=True, text=True, env=lenv)
+        check("bbb.py: admin prints no-memory reminder to stderr",
+              ap.returncode == 0 and ADMIN_REMINDER in ap.stderr,
+              ap.stderr)
     else:
         # Fake `claude` in temp PATH that dumps relevant env vars
         fbin = tmp / "fakebin"
@@ -170,6 +177,10 @@ for runner_name, cmd_prefix in [("bbb (sh)", ["sh", str(BBB_SH)]), ("bbb.py", [s
               and "TIER=read-only" in lp.stdout
               and "--permission-mode plan" in lp.stdout,
               lp.stdout + lp.stderr)
+        ap = subprocess.run([*cmd_prefix, "admin"], capture_output=True, text=True, env=lenv)
+        check("bbb (sh): admin prints no-memory reminder to stderr",
+              ap.returncode == 0 and ADMIN_REMINDER in ap.stderr,
+              ap.stderr)
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

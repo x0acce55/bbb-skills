@@ -144,7 +144,7 @@ gen_domain_config() {
         and (. != "Bash(gcloud:*)")
       ));
     (.[0] // {})
-    | del(.enableAllProjectMcpServers)
+    | del(.enableAllProjectMcpServers, .enabledMcpjsonServers)
     | .autoMemoryEnabled = true
     | .autoMemoryDirectory = $mem
     | if (.permissions.allow // null) != null then
@@ -357,6 +357,7 @@ case "$cmd" in
     TIER=privileged MODE=acceptEdits DIR="$VAULT"
     if [ "${1:-}" = "--ro" ]; then TIER=read-only MODE=plan; shift; fi
     unset BBB_SESSION_DOMAIN 2>/dev/null || true
+    printf '%s\n' 'root session: vault upkeep only, no memory. Use `bbb <domain>` for scope work.' >&2
     ;;
   *)
     [ -d "$VAULT/projects/$cmd" ] || { echo "bbb: unknown domain '$cmd'" >&2; usage >&2; exit 64; }
