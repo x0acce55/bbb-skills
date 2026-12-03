@@ -92,7 +92,8 @@ repo. It:
    (`autoMemoryEnabled: false`, removing root `autoMemoryDirectory` and deprecated
    broad `gcloud` allows),
 4. installs `bbb` into `/opt/homebrew/bin` (POSIX) or `%USERPROFILE%\bin` (`bbb` +
-   `bbb.cmd` on Windows; override with `BBB_BIN_DIR`).
+   `bbb.cmd` on Windows; override with `BBB_BIN_DIR`). On Windows it also adds that
+   folder to the user PATH (HKCU) if it is missing; open a new terminal afterwards.
 
 It does **not** trust the domain folders — that is interactive and per machine.
 See **Trust each domain once** below; until it is done the generated grants do

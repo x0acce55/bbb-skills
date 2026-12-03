@@ -304,6 +304,39 @@ def gen_domain_config(vault: Path, machine: str, domain: str, py: str, dry: bool
         print(f"  generated projects/{domain}/.claude/settings.json + settings.local.json{mcp_note}")
 
 
+def norm(p) -> str:
+    return os.path.normcase(os.path.normpath(str(p)))
+
+
+def ensure_user_path(target: Path) -> str:
+    """Windows only: add target to the HKCU user PATH if missing (as twss install.py).
+
+    Returns present|added|failed:<why>. New terminals see it; open ones don't.
+    """
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment", 0,
+                            winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+            try:
+                val, typ = winreg.QueryValueEx(key, "Path")
+            except FileNotFoundError:
+                val, typ = "", winreg.REG_EXPAND_SZ
+            entries = [e for e in val.split(";") if e]
+            if any(norm(os.path.expandvars(e)) == norm(target) for e in entries):
+                return "present"
+            new = (val.rstrip(";") + ";" if val else "") + str(target)
+            winreg.SetValueEx(key, "Path", 0, typ, new)
+    except Exception as e:  # noqa: BLE001 -- report, never abort the install
+        return f"failed:{e}"
+    try:  # tell Explorer and new shells the environment changed
+        import ctypes
+        ctypes.windll.user32.SendMessageTimeoutW(
+            0xFFFF, 0x001A, 0, "Environment", 0x0002, 5000, None)
+    except Exception:  # noqa: BLE001
+        pass
+    return "added"
+
+
 def write_shims(dry: bool):
     if IS_WINDOWS:
         bin_dir = Path(os.environ.get("BBB_BIN_DIR") or (Path.home() / "bin"))
@@ -322,6 +355,12 @@ def write_shims(dry: bool):
         except OSError:
             pass
         print(f"  wrote {cmd_shim} and {sh_shim}")
+        result = ensure_user_path(bin_dir)
+        if result == "added":
+            print(f"  added {bin_dir} to the user PATH (open a new terminal to use `bbb`)")
+        elif result.startswith("failed"):
+            print(f"  NOTE: could not add {bin_dir} to the user PATH ({result[7:]}); "
+                  "add it by hand")
     else:
         bin_dir = Path(os.environ.get("BBB_BIN_DIR") or "/opt/homebrew/bin")
         target = bin_dir / "bbb"

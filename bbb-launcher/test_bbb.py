@@ -341,5 +341,84 @@ for raw in ("//server/share/BBB", "\\\\server\\share\\BBB", "BBB"):
                        capture_output=True, text=True)
     check(f"bbb (sh): refuses {raw!r}", r.returncode != 0 and not r.stdout, r.stdout)
 
+# ---- #11: no machine paths in fragments; Windows shims land on the user PATH ----
+print("\ndomain fragments are machine-agnostic; Windows PATH (#11)")
+import re as _re  # noqa: E402
+ABS_USER_PATH = _re.compile(r"(/Users/[^/\s]+|/home/[^/\s]+|[A-Za-z]:\\\\Users\\\\|[A-Za-z]:/Users/)")
+for frag in sorted((LAUNCHER_DIR / "domains").glob("*.json")):
+    text = frag.read_text(encoding="utf-8")
+    hits = ABS_USER_PATH.findall(text)
+    check(f"fragment {frag.name} holds no machine-specific home path", not hits, hits)
+    check(f"fragment {frag.name} does not call the domain folder a git repository",
+          "git repository at" not in text)
+
+import types  # noqa: E402
+
+
+class FakeWinreg(types.ModuleType):
+    HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_EXPAND_SZ = 1, 2, 4, 2
+
+    def __init__(self, path_value):
+        super().__init__("winreg")
+        self.value, self.writes = path_value, []
+
+    def OpenKey(self, *a):
+        fake = self
+
+        class Key:
+            def __enter__(self):
+                return fake
+
+            def __exit__(self, *e):
+                return False
+        return Key()
+
+    def QueryValueEx(self, key, name):
+        if self.value is None:
+            raise FileNotFoundError
+        return self.value, self.REG_EXPAND_SZ
+
+    def SetValueEx(self, key, name, _r, typ, val):
+        self.writes.append(val)
+        self.value = val
+
+
+with tempfile.TemporaryDirectory() as wtmp:
+    bin_dir = Path(wtmp) / "bin"
+    saved = (bbb_mod.IS_WINDOWS, os.environ.get("BBB_BIN_DIR"), sys.modules.get("winreg"))
+    try:
+        bbb_mod.IS_WINDOWS = True
+        os.environ["BBB_BIN_DIR"] = str(bin_dir)
+        for start, want_added in ((r"C:\\Windows;C:\\Tools", True), (None, True),
+                                  (str(bin_dir) + ";C:\\Tools", False)):
+            fake = FakeWinreg(start)
+            sys.modules["winreg"] = fake
+            bbb_mod.write_shims(False)
+            label = "missing" if start is None else ("present" if not want_added else "absent")
+            if want_added:
+                check(f"Windows shims: user PATH {label} -> bin dir appended once",
+                      len(fake.writes) == 1 and fake.writes[0].split(";")[-1] == str(bin_dir)
+                      and (start is None or fake.writes[0].startswith(start + ";")), fake.writes)
+            else:
+                check("Windows shims: bin dir already on the user PATH -> no write",
+                      fake.writes == [], fake.writes)
+        check("Windows shims: bbb.cmd and bbb written",
+              (bin_dir / "bbb.cmd").is_file() and (bin_dir / "bbb").is_file())
+        sys.modules.pop("winreg", None)
+        if saved[2] is None:
+            r = bbb_mod.ensure_user_path(bin_dir)
+            check("ensure_user_path reports failure without winreg, never raises",
+                  r.startswith("failed:"), r)
+    finally:
+        bbb_mod.IS_WINDOWS = saved[0]
+        if saved[1] is None:
+            os.environ.pop("BBB_BIN_DIR", None)
+        else:
+            os.environ["BBB_BIN_DIR"] = saved[1]
+        if saved[2] is not None:
+            sys.modules["winreg"] = saved[2]
+        else:
+            sys.modules.pop("winreg", None)
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

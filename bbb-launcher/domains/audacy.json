@@ -87,7 +87,7 @@
       "**Protected IaC scopes**: IAM, RBAC, networking, quota, and node-pool resources; anything whose name or tag carries `prod` or `production` as a whole word or name segment — includes knowledge-catalog/kc-prod-catalog-iam.md and audacy-cloud/tf-gcp-folder-iam-authoritative-mode.md as flagged IaC-adjacent docs",
       "### User-specific",
       "**Primary use of Claude Code**: cloud infrastructure / IAM and data-governance work on GCP and AWS for Audacy (gcloud, aws, bq, terraform-related CLI usage)",
-      "**Trusted repo**: The git repository at /Users/josiah.nosek/claude-code/big-beautiful-brain/BBB/projects/audacy (no remotes configured — treat as local-only until a remote is set)",
+      "**Trusted repo**: None — this domain folder (`projects/audacy/` in the BBB vault, wherever the vault lives on this machine) is Obsidian notes synced by Obsidian Sync, not a git repository; never treat it as a push target",
       "**Org-specific CLIs**: gcloud, aws, bq, glab, twss (twss frequency notable but purpose unclear from recon)",
       "routine under this project's working directory prefix only — no other project's transcripts were mined (Q2 scope)"
     ]
