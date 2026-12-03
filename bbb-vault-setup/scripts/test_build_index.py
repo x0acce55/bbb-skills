@@ -205,6 +205,8 @@ def main():
     scenario_per_scope()
     print("\nmemlock (local distillation lock)")
     scenario_memlock()
+    print("\nmemlock liveness (shared hosts, Windows, heartbeat ownership)")
+    scenario_memlock_liveness()
     print("\nverify_setup (seed file, hostname registry, per-scope memory)")
     scenario_verify_setup()
     print("\nsync conflict copies (one shared pattern list)")
@@ -406,6 +408,81 @@ def scenario_memlock():
                  "--session", "F", "--pid", live, "--machine", "x")
     check("legacy leading vault arg and --machine are tolerated", legacy.returncode == 0,
           legacy.stdout + legacy.stderr)
+    run("memlock.py", "release", "--force")
+
+
+def fake_ps(chain):
+    """A subprocess.run stand-in answering `ps -o ppid=,comm= -p N` from {pid: (ppid, comm)}."""
+    class Done:
+        def __init__(self, stdout):
+            self.stdout = stdout
+
+    def fake(cmd, **_kw):
+        pid = int(cmd[-1])
+        if pid not in chain:
+            return Done("")
+        ppid, comm = chain[pid]
+        return Done(f"{ppid:>6} {comm}\n")
+    return fake
+
+
+def scenario_memlock_liveness():
+    sys.path.insert(0, str(SCRIPTS))
+    import memlock
+    if not hasattr(memlock, "agent_process"):          # pre-fix memlock: report, don't crash
+        check("memlock exposes agent_process/is_shared_host/_windows", False)
+        return
+    real_run, real_ppid, real_win = memlock.subprocess.run, memlock.os.getppid, memlock._windows
+    me = os.getpid()
+    ag = "/Applications/Antigravity.app/Contents/Resources/bin/language_serve"
+    try:
+        memlock.os.getppid = lambda: 100
+        memlock.subprocess.run = fake_ps({100: (90, "-zsh"), 90: (1, ag)})
+        check("known-bad: Antigravity's shared language_server is not recorded as the holder",
+              memlock.agent_process() == (None, "language_serve"), memlock.agent_process())
+        memlock.subprocess.run = fake_ps({
+            100: (90, "/bin/zsh"),
+            90: (1, "/Applications/Visual Studio Code.app/Contents/Frameworks/"
+                    "Code Helper (Plugin).app/Contents/MacOS/Code Helper (Plugin)")})
+        check("known-bad: a VS Code extension host is not recorded either",
+              memlock.agent_pid() is None)
+        memlock.subprocess.run = fake_ps({100: (90, "zsh"), 90: (80, "claude"), 80: (1, ag)})
+        check("known-good: a per-session agent (claude) is recorded",
+              memlock.agent_process() == (90, "claude"), memlock.agent_process())
+        memlock._windows = lambda: True
+        check("known-bad: on Windows no PID is recorded (TTL fallback)",
+              memlock.agent_process() == (None, None), memlock.agent_process())
+    finally:
+        memlock.subprocess.run, memlock.os.getppid, memlock._windows = real_run, real_ppid, real_win
+    for name, want in (("language_server", True), ("Code.exe", True), ("Cursor", True),
+                       ("electron", True), ("claude", False), ("node", False),
+                       ("gemini", False)):
+        check(f"is_shared_host({name!r}) is {want}", memlock.is_shared_host(name) is want)
+
+    # A PID-less lock is judged by its heartbeat, even while the shared host runs on.
+    fresh = memlock.iso(memlock.now())
+    check("known-good: PID-less lock with a fresh heartbeat is held",
+          memlock.stale_reason({"session": "s", "acquired": fresh, "heartbeat": fresh,
+                                "pid": None, "ttl_seconds": 900}) is None)
+    check("known-bad: PID-less lock past its TTL is stale",
+          memlock.stale_reason({"session": "s", "acquired": "2026-01-01T00:00:00Z",
+                                "heartbeat": "2026-01-01T00:00:00Z", "pid": None,
+                                "ttl_seconds": 900}) is not None)
+
+    lock = Path(ISOLATION) / "distill.lock"
+    lock.unlink(missing_ok=True)
+    run("memlock.py", "acquire", "--scope", "audacy", "--session", "A", "--pid", me)
+    hb = run("memlock.py", "heartbeat")
+    check("known-bad: heartbeat with no session id is refused",
+          hb.returncode == 1 and "no session id" in hb.stderr, hb.stdout + hb.stderr)
+    hb = run("memlock.py", "heartbeat", "--session", "B")
+    check("known-bad: heartbeat from another session is refused", hb.returncode == 3,
+          hb.stdout + hb.stderr)
+    hb = run("memlock.py", "heartbeat", env=test_env(ANTIGRAVITY_CONVERSATION_ID="A"))
+    check("known-good: heartbeat takes the session from the environment", hb.returncode == 0,
+          hb.stdout + hb.stderr)
+    data = json.loads(lock.read_text())
+    check("lock records the holder field", "holder" in data, data)
     run("memlock.py", "release", "--force")
 
 

@@ -14,12 +14,20 @@ Usage:
     python memlock.py acquire   --scope <domain|vault> [--session ID] [--pid N] [--ttl 900]
     python memlock.py heartbeat [--session ID]
     python memlock.py release   [--session ID] [--force]
+
+heartbeat and release act only for the holding session, so both need a session
+id (from --session or the environment); without one they refuse.
     python memlock.py break --force
 
 --session defaults to $BBB_SESSION_ID, $CLAUDE_CODE_SESSION_ID or
 $ANTIGRAVITY_CONVERSATION_ID, so an agent normally passes only --scope.
 --pid defaults to the nearest ancestor process that is not a shell -- the
-agent itself, which outlives this command. A vault path given before the
+agent itself, which outlives this command. No PID is recorded (so the lock
+falls back to heartbeat + TTL) when that ancestor is a host process shared by
+many sessions -- Antigravity's language_server, a VS Code / Cursor / Electron
+host -- because it stays alive after the session ends and would pin the lock
+for --max-age; and on Windows, where the parent is a short-lived shell. A
+session holding a PID-less lock must run `heartbeat` more often than --ttl. A vault path given before the
 command (the old `memlock.py <vault> acquire ...` form) is accepted and ignored,
 as is --machine.
 
@@ -49,6 +57,13 @@ DEFAULT_TTL = 900               # seconds, used only when no PID is recorded
 DEFAULT_MAX_AGE = 4 * 3600      # a live PID holding longer than this is presumed recycled
 SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ksh", "tcsh", "csh", "env", "timeout",
           "python", "python3", "pwsh", "powershell", "cmd", "nohup", "sudo", "uv"}
+# Ancestors that host many agent sessions and outlive each of them. A PID here
+# says nothing about whether *this* session is alive. `ps` truncates comm, so
+# prefixes are matched too (Antigravity's shows as "language_serve").
+SHARED_HOSTS = {"antigravity", "code", "code-insiders", "cursor", "windsurf", "electron",
+                "language_server"}
+SHARED_HOST_PREFIXES = ("language_serv", "code helper", "cursor helper", "electron",
+                        "antigravity helper")
 SESSION_VARS = ("BBB_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID")
 COMMANDS = {"status", "acquire", "heartbeat", "release", "break"}
 
@@ -104,35 +119,60 @@ def pid_alive(pid) -> bool:
     return True
 
 
-def agent_pid():
-    """The nearest ancestor that is not a shell: the agent that runs this command.
+def is_shared_host(comm) -> bool:
+    """True for a process that hosts many sessions (see SHARED_HOSTS)."""
+    name = Path(str(comm or "").strip()).name.lstrip("-").lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name in SHARED_HOSTS or name.startswith(SHARED_HOST_PREFIXES)
 
-    This script exits as soon as it has taken the lock, and agents run each
-    command in a fresh shell, so neither our own PID nor our parent's says
-    anything about whether the session is still alive.
+
+def _windows() -> bool:
+    return os.name == "nt"
+
+
+def agent_pid():
+    """The PID worth recording for liveness, or None to fall back to heartbeat + TTL.
+
+    The nearest ancestor that is not a shell is the agent that runs this
+    command. This script exits as soon as it has taken the lock, and agents
+    run each command in a fresh shell, so neither our own PID nor our
+    parent's says anything about whether the session is still alive.
+
+    None on Windows (the parent is a transient shell and there is no `ps` to
+    walk further), and None when the ancestor is a shared host such as
+    Antigravity's language_server, which outlives every session it runs.
     """
-    if os.name == "nt":
-        return os.getppid()
+    pid, _comm = agent_process()
+    return pid
+
+
+def agent_process():
+    """(pid or None, comm or None) for the agent that runs this command."""
+    if _windows():
+        return None, None
     pid = os.getppid()
     for _ in range(12):
         try:
             out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)],
                                  capture_output=True, text=True, timeout=5).stdout.strip()
         except (OSError, subprocess.SubprocessError):
-            return None
+            return None, None
         if not out:
-            return None
+            return None, None
         ppid, _, comm = out.partition(" ")
         name = Path(comm.strip()).name.lstrip("-").lower()
         if name not in SHELLS:
-            return pid
+            if is_shared_host(name):
+                return None, name
+            return pid, name
         try:
             pid = int(ppid)
         except ValueError:
-            return None
+            return None, None
         if pid <= 1:
-            return None
-    return None
+            return None, None
+    return None, None
 
 
 def default_session():
@@ -192,6 +232,7 @@ def payload(args):
         "session": args.session,
         "scope": args.scope,
         "pid": args.pid,
+        "holder": getattr(args, "holder", None),
         "machine": os.environ.get("BBB_MACHINE_ID") or args.machine,
         "host": platform.node(),
         "operation": args.operation,
@@ -259,8 +300,9 @@ def cmd_status(args) -> int:
 def cmd_acquire(args) -> int:
     if not require_session(args):
         return 1
+    args.holder = None
     if args.pid is None:
-        args.pid = agent_pid()
+        args.pid, args.holder = agent_process()
     for _attempt in range(2):
         if create_exclusive(payload(args)):
             print(f"acquired: session {args.session}, scope {args.scope}, "
@@ -289,11 +331,13 @@ def cmd_acquire(args) -> int:
 
 
 def cmd_heartbeat(args) -> int:
+    if not require_session(args):
+        return 1
     lock = read_lock()
     if lock is None:
         print("no lock to refresh", file=sys.stderr)
         return 1
-    if args.session and lock.get("session") != args.session:
+    if lock.get("session") != args.session:
         print(f"REFUSED: {describe(lock)}", file=sys.stderr)
         return 3
     lock["heartbeat"] = iso(now())
