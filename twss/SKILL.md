@@ -166,6 +166,67 @@ left unspecified it drifts, and it did drift, silently, for days.
   decline took: `DECLINE hash-void`, `ttl-expired`, `consumed`, `no-match`,
   `sandbox-escape`. Read those two before concluding anything.
 
+## Measured gotchas
+
+Measured on audacy-macbookpro-2 from the hook source and the allow logs,
+2026-09-07 to 2026-10-18; distilled here from the vault's memory buffer on
+2026-12-03. Each one produces a wrong conclusion if assumed.
+
+- **`DECLINE` is not a block.** A decline logs a branch, prints nothing and hands
+  the call to normal permission handling. Thousands of DECLINE lines are the hook
+  staying quiet about traffic it never gated, not refusals; never cite a decline
+  count as enforcement.
+- **The denylist matches the whole command string, heredoc bodies included.** A
+  `cat >> note.md <<'EOF'` whose *prose* mentions a denied token is refused as
+  `REFUSED-DENYLIST`, naming a command nobody issued. Backtick the token so it is
+  never whitespace-delimited, or write the file with the Write tool.
+- **The log is an unredacted copy of every hooked command** while an approval is
+  active: paths, secret *names*, project ids, whole heredoc documents. It does not
+  capture expanded variable values, so it is credential-free only while nobody
+  pastes a literal secret into a command. Treat it as sensitive; don't share it.
+- **The TTL is an environment default** (`TWSS_TTL_SECONDS`, default 1800). Read
+  the operative value from the log's `APPROVED … (ttl NNNNs)` line rather than
+  assuming 30 minutes; a changed number weakens the gate with no other trace.
+- **An approval buys a window, not a queue.** Each line runs once per approval;
+  re-running a line costs the user another approve. Measured approve-to-last-line
+  was median 40 s at the vault root and 5 s in a domain, max about 90% of the TTL;
+  a few approvals were never consumed at all.
+- **The root resolves from `$BBB_VAULT_ROOT` or the working directory.** An
+  `! twss approve` typed from a drifted shell finds no queue and returns silently,
+  indistinguishable from a hook fault. Every ask names the absolute queue path
+  **and** the directory to approve from. A second queue under a domain directory
+  absorbs an approve run from there.
+- **Any change to the queue voids the approval** (`VOID (queue changed since
+  approval)`), whichever tool made it — so a classifier forcing a Write-tool edit
+  of the queue fails safe.
+- **`twss status` shows consumption under the current approval only.** After
+  expiry every line shows `[    ]`, including lines that ran. To know whether a
+  queue ran, list the log's `APPROVED` and `ALLOW line N <hash>` rows. Don't
+  `grep -c` the hash: your own verification command is logged as a DECLINE
+  carrying the hash and inflates the count.
+- **One queue file per root is shared by every session working there.** Staging a
+  queue silently overwrites another live session's. Run `twss backup` first (it
+  archives outside the vault, per the rule above) and record the sha256, run
+  yours, restore the original and confirm the hash matches byte for byte, and say
+  so in the daily note; meanwhile the owning session's calls decline `hash-void`
+  or `no-match`. To find the owner, grep transcripts for a unique queue comment;
+  matching a peer to a transcript by start time is inference — say so.
+- **An approval runs lines the auto-mode classifier refuses** (e.g. a settings
+  edit it calls Self-Modification); new `permissions.allow` rules take effect with
+  no restart. twss tags some read-only lines (`python3 -c 'json.load(…)'`) WRITE.
+- **Queue inputs must be durable.** The hash covers the command text, not the
+  files a line reads, and a file under `/tmp` or `/private/tmp` can vanish while
+  `status` and every recorded hash still "verify". Stage inputs in a repo, put
+  their sha256 and byte count in the queue's comment block, re-check immediately
+  before running, and treat a missing file as a stop, not a retry. Posting the full
+  bytes for review is what makes a lost input recoverable.
+- **When ending a turn waiting on approve**, unprompted: lead with the hash and
+  line count from `twss status`, show the preview table, name the C5/C19 controls
+  (fails before the grant, known-good call after, probe runs, fails again after
+  expiry), mark fields that don't apply as absent, say plainly when the queue holds
+  more than this turn added (**one approve arms every line**), and offer to split a
+  queue that mixes unrelated items.
+
 ## What this does NOT do
 
 It streamlines Claude Code's permission prompts for a queue the user has read
