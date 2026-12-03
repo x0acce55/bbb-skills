@@ -20,12 +20,14 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from build_index import parse_frontmatter, SKIP_NAMES, CONFLICT_PATTERNS  # noqa: E402
+from build_index import (  # noqa: E402
+    parse_frontmatter, SKIP_NAMES, CONFLICT_PATTERNS, NON_PROJECT_DIRS, is_exempt,
+)
+from adr_ids import Ledger  # noqa: E402
 
 LINK = re.compile(r"\[\[([^\]|#]+)")
 FENCE = re.compile(r"```.*?```", re.DOTALL)
 CODE_SPAN = re.compile(r"`[^`\n]*`")
-EXEMPT = {"memories", ".claude", ".obsidian", ".git", ".trash"}
 
 # Claude Code loads only the first 200 lines or 25KB of a memory index, and the
 # guidance for instruction files is under 200 lines. Past these, content is either
@@ -39,6 +41,17 @@ MEMORY_INDEX_BYTES = 25 * 1024
 MEMORY_INDEX_ENTRY_BYTES = 300
 MEMORY_INDEX_BUDGET_BYTES = 8 * 1024
 INSTRUCTION_BUDGET_LINES = 200
+
+
+def memory_dirs(vault):
+    """Every per-machine buffer: root memories/<id>/ (legacy) and the per-scope
+    projects/<domain>/memories/<id>/ (ADR-VAULT-0001)."""
+    roots = [vault / "memories"]
+    projects = vault / "projects"
+    if projects.is_dir():
+        roots += [d / "memories" for d in sorted(projects.iterdir()) if d.is_dir()]
+    return [d for r in roots if r.is_dir() for d in sorted(r.iterdir())
+            if d.is_dir() and not d.name.startswith(".")]
 
 
 def strip_code(text):
@@ -56,7 +69,7 @@ def collect(vault):
     notes = []
     for path in sorted(vault.rglob("*.md")):
         rel = path.relative_to(vault)
-        if any(p in EXEMPT for p in rel.parts) or path.name in SKIP_NAMES:
+        if is_exempt(rel) or path.name in SKIP_NAMES:
             continue
         if any(pat in path.name.lower() for pat in CONFLICT_PATTERNS):
             continue
@@ -137,9 +150,9 @@ def main():
 
     # 3. Memory index overflow. Past the load limit, entries are silently invisible.
     overflow = []
-    mem = vault / "memories"
-    if mem.is_dir():
-        for idx in sorted(mem.glob("*/MEMORY.md")):
+    buffers = memory_dirs(vault)
+    if buffers:
+        for idx in [d / "MEMORY.md" for d in buffers if (d / "MEMORY.md").is_file()]:
             raw = idx.read_text(encoding="utf-8", errors="replace")
             n, b = len(raw.splitlines()), len(raw.encode("utf-8"))
             if n > MEMORY_INDEX_LINES or b > MEMORY_INDEX_BYTES:
@@ -153,8 +166,8 @@ def main():
     # 3b. Memory index cost budget. Every byte here is paid on every turn of every
     #     session, so the check is per entry and per file, not the load limit.
     costly = []
-    if mem.is_dir():
-        for idx in sorted(mem.glob("*/MEMORY.md")):
+    if buffers:
+        for idx in [d / "MEMORY.md" for d in buffers if (d / "MEMORY.md").is_file()]:
             raw = idx.read_text(encoding="utf-8", errors="replace")
             b = len(raw.encode("utf-8"))
             if b > MEMORY_INDEX_BUDGET_BYTES:
@@ -176,8 +189,8 @@ def main():
 
     # 4. Buffers accumulating without distillation.
     undistilled = []
-    if mem.is_dir():
-        for d in sorted(p for p in mem.iterdir() if p.is_dir()):
+    if buffers:
+        for d in buffers:
             files = list(d.glob("*.md"))
             if not files:
                 continue
@@ -185,7 +198,8 @@ def main():
             age = (today - oldest).days
             if age > 30:
                 undistilled.append(
-                    f"{d.name}: {len(files)} files, oldest {age} days -- run bbb-memory-distill"
+                    f"{d.relative_to(vault)}: {len(files)} files, oldest {age} days -- "
+                    "run bbb-memory-distill"
                 )
     out.section("memory buffers overdue for distillation", undistilled)
 
@@ -195,7 +209,8 @@ def main():
     projects = vault / "projects"
     if projects.is_dir():
         for domain in sorted(p for p in projects.iterdir() if p.is_dir()):
-            for folder in sorted(p for p in domain.iterdir() if p.is_dir()):
+            for folder in sorted(p for p in domain.iterdir()
+                                 if p.is_dir() and p.name not in NON_PROJECT_DIRS):
                 idx = folder / f"{folder.name}.md"
                 if not idx.exists():
                     continue
@@ -218,12 +233,10 @@ def main():
 
     # 6. Decisions nobody ever made.
     proposed, orphan_adrs, broken_chain = [], [], []
-    adr_ids = set()
+    ledger = Ledger(vault)
     for path, rel, text, fm in notes:
-        m = re.match(r"(ADR-\d{4})", path.stem)
-        if not m:
+        if path.stem not in ledger:
             continue
-        adr_ids.add(m.group(1))
         created = parse_date(fm.get("created"))
         status = (fm.get("status") or "").strip()
         if status == "proposed" and created and (today - created).days > args.proposed_days:
@@ -255,7 +268,7 @@ def main():
 
     chain = []
     for stem, sup, status in broken_chain:
-        if sup not in adr_ids:
+        if ledger.resolve(sup)[0] is None:
             chain.append(f"{stem} superseded_by {sup}, which does not exist")
         elif status != "superseded":
             chain.append(f"{stem} has superseded_by but status is '{status}'")
@@ -281,7 +294,8 @@ def main():
             for key in ("up", "decisions", "affects"):
                 v = fm.get(key) or []
                 for item in ([v] if isinstance(v, str) else v):
-                    targets.add(str(item).strip().strip('[]"'))
+                    item = str(item).strip().strip('[]"')
+                    targets.add(ledger.resolve(item)[0] or item)
             for tgt in targets:
                 tgt = tgt.strip().split("/")[-1]
                 if tgt and tgt not in seen:

@@ -4,10 +4,26 @@
 Answers one question: is the vault present, and is this machine registered against
 it? Content consistency is a different concern -- that's check_vault.py.
 
-Resolution order for the vault root:
+Resolution order for the vault root (ADR-VAULT-0002):
     1. the path given as an argument
     2. $BBB_VAULT_ROOT
-    3. walking up from the current directory looking for a .obsidian folder
+    3. walking up from the current directory to the first folder holding both
+       .obsidian/ and BBB.md
+    4. BBB_VAULT_ROOT in the seed file, ~/.config/bbb/env
+
+Resolution order for the machine ID:
+    1. $BBB_MACHINE_ID
+    2. BBB_MACHINE_ID in the seed file
+    3. env.BBB_MACHINE_ID in the vault's .claude/settings.local.json (legacy)
+
+The hostname is a cross-check only: machines/machines.md carries a
+`- Hostname: <name>` line under each `## <machine-id>` heading, and a mismatch
+or a missing block is a warning.
+
+Memory is per scope (ADR-VAULT-0001): each projects/<domain>/.claude/
+settings.local.json sets autoMemoryDirectory to
+<vault>/projects/<domain>/memories/<machine-id>, and the root sets
+autoMemoryEnabled: false. Until the migration has run these are warnings.
 
 Usage:
     python verify_setup.py [vault-root] [--json] [--quiet]
@@ -22,10 +38,14 @@ Exit codes are designed to be branched on by a SessionStart hook later:
 import argparse
 import json
 import os
+import platform
+import re
+import socket
 import sys
 from pathlib import Path
 
-CORE_DIRS = ("context", "decisions", "projects", "daily", "memories")
+CORE_DIRS = ("context", "decisions", "projects", "daily", "machines")
+PLACEHOLDER = re.compile(r"^$|^[(<]|tbd|to be filled|unknown|placeholder", re.IGNORECASE)
 ROOT_FILES = ("AGENTS.md", "CLAUDE.md")
 
 OK, WARN, BAD = "ok", "warn", "bad"
@@ -53,7 +73,29 @@ class Report:
         return "\n".join(out)
 
 
-def find_vault(explicit):
+def seed_path() -> Path:
+    explicit = os.environ.get("BBB_SEED_FILE")
+    return Path(explicit).expanduser() if explicit else Path.home() / ".config" / "bbb" / "env"
+
+
+def read_seed():
+    """KEY=value lines from the seed file (`export ` prefix and quotes allowed)."""
+    path = seed_path()
+    out = {}
+    if not path.is_file():
+        return out
+    for raw in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):]
+        key, _, value = line.partition("=")
+        out[key.strip()] = value.strip().strip('"').strip("'")
+    return out
+
+
+def find_vault(explicit, seed=None):
     """Return (path, how_it_was_found) or (None, reason)."""
     if explicit:
         return Path(explicit).expanduser(), "argument"
@@ -64,10 +106,82 @@ def find_vault(explicit):
 
     here = Path.cwd().resolve()
     for candidate in [here, *here.parents]:
-        if (candidate / ".obsidian").is_dir():
-            return candidate, "found .obsidian walking up from cwd"
+        if (candidate / ".obsidian").is_dir() and (candidate / "BBB.md").is_file():
+            return candidate, "found .obsidian/ + BBB.md walking up from cwd"
 
-    return None, "no argument, no $BBB_VAULT_ROOT, no .obsidian above cwd"
+    seeded = (seed or {}).get("BBB_VAULT_ROOT")
+    if seeded:
+        return Path(seeded).expanduser(), f"BBB_VAULT_ROOT in {seed_path()}"
+
+    return None, ("no argument, no $BBB_VAULT_ROOT, no .obsidian/ + BBB.md above cwd, "
+                  "no seed file")
+
+
+def this_hostnames():
+    names = {socket.gethostname(), platform.node()}
+    return {n.lower().split(".")[0] for n in names if n}
+
+
+def registry_hostnames(root: Path):
+    """{machine-id: hostname} from machines/machines.md, or None if there is no registry."""
+    path = root / "machines" / "machines.md"
+    if not path.is_file():
+        return None
+    out, current = {}, None
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        heading = re.match(r"^##\s+(\S+)\s*$", line)
+        if heading:
+            current = heading.group(1).strip("`")
+            continue
+        if line.startswith("#"):
+            current = None
+            continue
+        m = re.match(r"^\s*[-*]\s*hostname:\s*(.*)$", line, re.IGNORECASE)
+        if m and current and current not in out:
+            out[current] = m.group(1).strip().strip("`").strip()
+    return out
+
+
+def scope_memory(root: Path, machine):
+    """[(level, label, detail)] for each domain's per-scope memory settings."""
+    out = []
+    projects = root / "projects"
+    if not projects.is_dir() or not machine:
+        return out
+    for domain in sorted(p for p in projects.iterdir()
+                         if p.is_dir() and not p.name.startswith(".")):
+        want = (root / "projects" / domain.name / "memories" / machine).resolve()
+        local = domain / ".claude" / "settings.local.json"
+        shared = domain / ".claude" / "settings.json"
+        got = None
+        if local.is_file():
+            try:
+                got = (json.loads(local.read_text(encoding="utf-8")) or {}).get(
+                    "autoMemoryDirectory")
+            except json.JSONDecodeError as exc:
+                out.append((WARN, f"{domain.name}: settings.local.json invalid", str(exc)))
+                continue
+        if not got:
+            out.append((WARN, f"{domain.name}: no per-scope autoMemoryDirectory",
+                        f"set it in projects/{domain.name}/.claude/settings.local.json "
+                        f"to {want}"))
+        elif Path(got).expanduser().resolve() != want:
+            out.append((WARN, f"{domain.name}: autoMemoryDirectory points elsewhere",
+                        f"declared {got}, expected {want}"))
+        else:
+            out.append((OK, f"{domain.name}: memory at projects/{domain.name}/memories/{machine}",
+                        ""))
+        if shared.is_file():
+            try:
+                shared_mem = (json.loads(shared.read_text(encoding="utf-8")) or {}).get(
+                    "autoMemoryDirectory")
+            except json.JSONDecodeError:
+                shared_mem = None
+            if shared_mem:
+                out.append((WARN, f"{domain.name}: autoMemoryDirectory in synced settings.json",
+                            "a machine path in a synced file is inherited by every machine; "
+                            "move it to settings.local.json"))
+    return out
 
 
 def looks_like_vault(root: Path):
@@ -113,7 +227,8 @@ def main() -> int:
     report = Report()
     result = {"vault_found": False, "machine_registered": False}
 
-    root, how = find_vault(args.vault)
+    seed = read_seed()
+    root, how = find_vault(args.vault, seed)
     if root is None:
         report.add(BAD, "Vault NOT found", how)
         if args.as_json:
@@ -148,82 +263,115 @@ def main() -> int:
 
     settings, spath, err = read_settings(root)
     if settings is None:
-        report.add(BAD, "settings.local.json " + err, str(spath))
-        registered = False
+        level = WARN if err == "missing" else BAD
+        report.add(level, "settings.local.json " + err, str(spath))
+        settings = {}
     else:
         report.add(OK, "settings.local.json present and valid")
-        env = settings.get("env", {}) or {}
-        machine = env.get("BBB_MACHINE_ID")
-        declared_root = env.get("BBB_VAULT_ROOT")
-        mem = settings.get("autoMemoryDirectory")
+    env = settings.get("env", {}) or {}
 
-        registered = bool(machine and mem)
-        result["machine_id"] = machine
+    # Machine identity: env, then the seed file, then the legacy settings env block.
+    sources = [("$BBB_MACHINE_ID", os.environ.get("BBB_MACHINE_ID")),
+               (f"seed file {seed_path()}", seed.get("BBB_MACHINE_ID")),
+               ("settings.local.json env", env.get("BBB_MACHINE_ID"))]
+    found = [(src, val) for src, val in sources if val]
+    machine = found[0][1] if found else None
+    result["machine_id"] = machine
+    result["machine_source"] = found[0][0] if found else None
+    registered = bool(machine)
+    if machine:
+        report.add(OK, f"machine is '{machine}'", f"from {found[0][0]}")
+        others = {val for _src, val in found if val != machine}
+        if others:
+            report.add(WARN, "machine ID sources disagree",
+                       "; ".join(f"{src}={val}" for src, val in found))
+    else:
+        report.add(BAD, "no machine ID", "set BBB_MACHINE_ID in ~/.config/bbb/env "
+                   "(bbb install writes it); this machine is unregistered")
+    if not seed_path().is_file():
+        report.add(WARN, "no seed file", f"{seed_path()} -- agents other than Claude Code "
+                   "cannot find the machine or vault")
+    elif not seed.get("BBB_MACHINE_ID"):
+        report.add(WARN, "seed file has no BBB_MACHINE_ID", str(seed_path()))
 
-        if machine:
-            report.add(OK, f"machine registered as '{machine}'")
+    declared_root = os.environ.get("BBB_VAULT_ROOT") or seed.get("BBB_VAULT_ROOT") \
+        or env.get("BBB_VAULT_ROOT")
+    if declared_root:
+        if Path(declared_root).expanduser().resolve() == root.resolve():
+            report.add(OK, "declared BBB_VAULT_ROOT matches this vault")
         else:
-            report.add(BAD, "env.BBB_MACHINE_ID not set", "this machine is unregistered")
+            report.add(BAD, "declared BBB_VAULT_ROOT points somewhere else",
+                       f"declared {declared_root}, actual {root}")
+    else:
+        report.add(OK, "BBB_VAULT_ROOT not declared", "found by walking up, which is enough")
 
-        if declared_root:
-            if Path(declared_root).expanduser().resolve() == root.resolve():
-                report.add(OK, "env.BBB_VAULT_ROOT matches this vault")
-            else:
-                report.add(
-                    BAD,
-                    "env.BBB_VAULT_ROOT points somewhere else",
-                    f"declared {declared_root}, actual {root}",
-                )
-                registered = False
+    # Hostname cross-check against the registry (warn only; IDs are chosen names).
+    registry = registry_hostnames(root)
+    hosts = this_hostnames()
+    result["hostname"] = sorted(hosts)
+    if registry is None:
+        report.add(WARN, "no machines/machines.md", "hostname cross-check skipped")
+    elif machine:
+        listed = registry.get(machine)
+        if listed is None:
+            report.add(WARN, f"no '## {machine}' block with a Hostname: line in machines.md")
+        elif PLACEHOLDER.search(listed):
+            report.add(WARN, f"machines.md hostname for '{machine}' is a placeholder", listed)
+        elif listed.lower().split(".")[0] in hosts:
+            report.add(OK, f"hostname matches machines.md ({listed})")
         else:
-            report.add(WARN, "env.BBB_VAULT_ROOT not set", "vault won't self-locate")
+            report.add(WARN, "hostname does not match machines.md",
+                       f"registry says {listed}, this machine is {', '.join(sorted(hosts))} "
+                       "-- a copied seed file or cloned disk?")
+        for other, name in registry.items():
+            if other != machine and name and not PLACEHOLDER.search(name) \
+                    and name.lower().split(".")[0] in hosts:
+                report.add(WARN, f"this hostname is registered to '{other}' too",
+                           f"machines.md lists {name} under ## {other}")
 
-        if mem:
-            mpath = Path(mem).expanduser()
-            if not mpath.is_dir():
-                report.add(BAD, "autoMemoryDirectory does not exist", str(mpath))
-                registered = False
-            elif root.resolve() not in mpath.resolve().parents:
-                report.add(BAD, "autoMemoryDirectory is outside the vault", str(mpath))
-                registered = False
-            elif machine and mpath.name != machine:
-                report.add(
-                    BAD,
-                    "autoMemoryDirectory does not match the machine id",
-                    f"buffer is '{mpath.name}', machine is '{machine}' -- two machines "
-                    "sharing a buffer is the failure ADR-0009 exists to prevent",
-                )
-                registered = False
-            else:
-                report.add(OK, f"memory buffer at memories/{mpath.name}")
+    # Root memory: off under per-scope memory. A legacy root buffer is still
+    # validated, because two machines sharing one buffer is the ADR-0009 failure.
+    if settings.get("autoMemoryEnabled") is False:
+        report.add(OK, "root auto-memory is off (memory is per scope)")
+    else:
+        report.add(WARN, "root auto-memory is still on",
+                   "set autoMemoryEnabled: false in the root settings.local.json once "
+                   "memory has moved to the scopes")
+    mem = settings.get("autoMemoryDirectory")
+    if mem:
+        mpath = Path(mem).expanduser()
+        if root.resolve() not in mpath.resolve().parents:
+            report.add(BAD, "root autoMemoryDirectory is outside the vault", str(mpath))
+        elif machine and mpath.name != machine:
+            report.add(BAD, "root autoMemoryDirectory does not match the machine id",
+                       f"buffer is '{mpath.name}', machine is '{machine}' -- two machines "
+                       "sharing a buffer is the failure ADR-0009 exists to prevent")
         else:
-            report.add(BAD, "autoMemoryDirectory not set")
-            registered = False
+            report.add(WARN, f"root memory buffer still set (memories/{mpath.name})",
+                       "legacy; remove after the per-scope migration")
 
-        vault_id = env.get("BBB_VAULT_ID")
-        if vault_id:
-            report.add(OK, f"vault identified as '{vault_id}'")
-        else:
-            report.add(
-                WARN,
-                "env.BBB_VAULT_ID not set",
-                "with multiple vaults, session tooling cannot tell them apart (ADR-0019)",
-            )
+    for level, label, detail in scope_memory(root, machine):
+        report.add(level, label, detail)
 
-        skill = env.get("BBB_SETUP_SKILL")
-        source = env.get("BBB_SETUP_SOURCE")
-        if skill:
-            report.add(OK, f"setup skill declared as '{skill}'")
-        else:
-            report.add(WARN, "env.BBB_SETUP_SKILL not declared")
-        if source:
-            report.add(OK, "setup skill source recorded", source)
-        else:
-            report.add(
-                WARN,
-                "env.BBB_SETUP_SOURCE not set",
-                "set this once the skill is published to git",
-            )
+    vault_id = os.environ.get("BBB_VAULT_ID") or seed.get("BBB_VAULT_ID") \
+        or env.get("BBB_VAULT_ID")
+    if vault_id:
+        report.add(OK, f"vault identified as '{vault_id}'")
+    else:
+        report.add(WARN, "BBB_VAULT_ID not set",
+                   "with multiple vaults, session tooling cannot tell them apart (ADR-0019)")
+
+    skill = env.get("BBB_SETUP_SKILL")
+    source = env.get("BBB_SETUP_SOURCE")
+    if skill:
+        report.add(OK, f"setup skill declared as '{skill}'")
+    else:
+        report.add(WARN, "env.BBB_SETUP_SKILL not declared")
+    if source:
+        report.add(OK, "setup skill source recorded", source)
+    else:
+        report.add(WARN, "env.BBB_SETUP_SOURCE not set",
+                   "set this once the skill is published to git")
 
     if (root / ".git").exists() or (root / ".gitignore").exists():
         if sync_excluded(root):
@@ -234,6 +382,10 @@ def main() -> int:
                 "settings.local.json is NOT excluded from sync",
                 "if it syncs, the other machine inherits this machine's memory path",
             )
+    else:
+        report.add(OK, "not a git repo: .claude/ is assumed local",
+                   "Obsidian Sync skips dot-folders other than .obsidian/ (documented "
+                   "behaviour; not checkable from here)")
 
     result["machine_registered"] = registered
 
