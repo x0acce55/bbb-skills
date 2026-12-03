@@ -27,10 +27,45 @@ die() { echo "bbb: $*" >&2; exit 1; }
 SELF="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 LAUNCHER_DIR="$(cd "$(dirname "$SELF")" && pwd)"
 REPO_DIR="$(cd "$LAUNCHER_DIR/.." && pwd)"
-SEED="${XDG_CONFIG_HOME:-$HOME/.config}/bbb/env"
+# One seed path rule everywhere (bbb, bbb.py, verify_setup.py):
+# $BBB_SEED_FILE, else $XDG_CONFIG_HOME/bbb/env, else ~/.config/bbb/env.
+SEED="${BBB_SEED_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/bbb/env}"
 BIN_DIR="${BBB_BIN_DIR:-/opt/homebrew/bin}"
 
 command -v jq >/dev/null 2>&1 || die "jq is required"
+
+# -------------------------------------------------------------- seed (data)
+# The seed is parsed, never sourced: only BBB_* keys are read, and a value is
+# taken literally ($(...), backticks and ; are just characters).
+
+SEED_LINE_RE='^[[:space:]]*(export[[:space:]]+)?'
+
+seed_keys() {
+  [ -f "$SEED" ] || return 0
+  sed -n -E "s/${SEED_LINE_RE}(BBB_[A-Z0-9_]+)=.*/\2/p" "$SEED" | awk '!seen[$0]++'
+}
+
+seed_has() {
+  [ -f "$SEED" ] && grep -Eq "${SEED_LINE_RE}$1=" "$SEED"
+}
+
+seed_get() {
+  # $1 = key. Prints its value: first match, CR and trailing blanks dropped,
+  # one pair of surrounding quotes removed.
+  [ -f "$SEED" ] || return 0
+  sed -n -E "s/${SEED_LINE_RE}$1=//p" "$SEED" | head -n 1 | tr -d '\r' \
+    | sed -E -e 's/[[:space:]]+$//' -e "s/^'(.*)'\$/\1/" -e 's/^"(.*)"$/\1/'
+}
+
+check_seed_value() {
+  # Refuse to write a value that single quotes cannot hold.
+  case "$2" in
+    *"'"*) die "$1: value contains a quote; refusing to write it to $SEED" ;;
+  esac
+  nl='
+'
+  case "$2" in *"$nl"*) die "$1: value contains a newline; refusing to write it" ;; esac
+}
 
 # --------------------------------------------------------------- diff helper
 
@@ -204,30 +239,20 @@ do_install() {
 
   if [ -z "$v" ]; then
     v="${BBB_VAULT_ROOT:-}"
-    if [ -z "$v" ] && [ -f "$SEED" ]; then
-      # shellcheck disable=SC1090
-      . "$SEED"
-      v="${BBB_VAULT_ROOT:-}"
-    fi
+    [ -n "$v" ] || v="$(seed_get BBB_VAULT_ROOT)"
   fi
   [ -n "$v" ] || die "install needs a vault root: bbb install [--dry-run] <vault-root>"
   v="$(cd "$v" && pwd -P)"
 
   local_json="$v/.claude/settings.local.json"
-  seed_m="" seed_vid=""
-  if [ -f "$SEED" ]; then
-    seed_m="$(sed -n 's/^BBB_MACHINE_ID=//p' "$SEED" | head -n 1)"
-    seed_vid="$(sed -n 's/^BBB_VAULT_ID=//p' "$SEED" | head -n 1)"
-  fi
-
-  m="" vid=""
+  # The seed is authoritative; the root env block is a legacy fallback only.
+  m="$(seed_get BBB_MACHINE_ID)" vid="$(seed_get BBB_VAULT_ID)"
   if [ -f "$local_json" ]; then
-    m="$(jq -r '.env.BBB_MACHINE_ID // empty' "$local_json")"
-    vid="$(jq -r '.env.BBB_VAULT_ID // empty' "$local_json")"
+    [ -n "$m" ] || m="$(jq -r '.env.BBB_MACHINE_ID // empty' "$local_json")"
+    [ -n "$vid" ] || vid="$(jq -r '.env.BBB_VAULT_ID // empty' "$local_json")"
   fi
-  [ -n "$m" ] || m="$seed_m"
-  [ -n "$vid" ] || vid="${seed_vid:-bbb}"
-  [ -n "$m" ] || die "no BBB_MACHINE_ID in $local_json or $SEED"
+  [ -n "$vid" ] || vid=bbb
+  [ -n "$m" ] || die "no BBB_MACHINE_ID in $SEED or $local_json"
 
   # Resolve and pin absolute Python interpreter (ADR-0038).
   py="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || true)"
@@ -236,12 +261,31 @@ do_install() {
   "$py" -c 'import sys' >/dev/null 2>&1 || die "'$py' cannot start — refusing to pin a dead interpreter"
   echo "  twss hook interpreter: $py"
 
-  # 1. Seed: vault root, machine ID, and vault ID (agent-agnostic identity).
+  # 1. Seed: vault root, machine ID, and vault ID (agent-agnostic identity),
+  # single-quoted. Other BBB_* seed keys are kept; BBB_SETUP_SKILL/SOURCE are
+  # carried over from a legacy root env block when the seed lacks them.
   seed_tmp="$(mktemp "${TMPDIR:-/tmp}/bbb-seed.XXXXXX")"
+  check_seed_value BBB_VAULT_ROOT "$v"
+  check_seed_value BBB_MACHINE_ID "$m"
+  check_seed_value BBB_VAULT_ID "$vid"
   {
-    printf 'BBB_VAULT_ROOT=%s\n' "$v"
-    printf 'BBB_MACHINE_ID=%s\n' "$m"
-    printf 'BBB_VAULT_ID=%s\n' "$vid"
+    printf "BBB_VAULT_ROOT='%s'\n" "$v"
+    printf "BBB_MACHINE_ID='%s'\n" "$m"
+    printf "BBB_VAULT_ID='%s'\n" "$vid"
+    for k in $(seed_keys); do
+      case "$k" in BBB_VAULT_ROOT|BBB_MACHINE_ID|BBB_VAULT_ID) continue ;; esac
+      val="$(seed_get "$k")"
+      check_seed_value "$k" "$val"
+      printf "%s='%s'\n" "$k" "$val"
+    done
+    for k in BBB_SETUP_SKILL BBB_SETUP_SOURCE; do
+      seed_has "$k" && continue
+      [ -f "$local_json" ] || continue
+      val="$(jq -r --arg k "$k" '.env[$k] // empty | tostring' "$local_json")"
+      [ -n "$val" ] || continue
+      check_seed_value "$k" "$val"
+      printf "%s='%s'\n" "$k" "$val"
+    done
   } > "$seed_tmp"
   apply_or_diff "$dry" "$SEED" "$seed_tmp"
   [ "$dry" = "0" ] && echo "  wrote $SEED"
@@ -289,6 +333,13 @@ do_install() {
   apply_or_diff "$dry" "$local_json" "$root_local_tmp"
   [ "$dry" = "0" ] && echo "  updated $local_json (autoMemoryEnabled=false, removed autoMemoryDirectory)"
 
+  # Install never writes an env block; report a legacy one (names only).
+  if [ -f "$local_json" ]; then
+    legacy="$(jq -r '(.env // {}) | keys[] | select(test("^BBB_[A-Z0-9_]+$"))' "$local_json" \
+      | tr '\n' ' ' | sed 's/ $//')"
+    [ -z "$legacy" ] || echo "  NOTE: $local_json env still sets $legacy; the seed ($SEED) is authoritative -- remove them by hand"
+  fi
+
   # 5. Link onto PATH.
   if [ "$dry" = "1" ]; then
     echo "=== SYMLINK (dry-run): $BIN_DIR/bbb -> $SELF ==="
@@ -310,10 +361,9 @@ do_install() {
 usage() {
   echo "usage: bbb <domain> [--ro] | bbb admin [--ro] | bbb install [--dry-run] [vault-root]"
   if [ -f "$SEED" ]; then
-    # shellcheck disable=SC1090
-    . "$SEED"
-    echo "domains ($BBB_VAULT_ROOT/projects):"
-    for d in "$BBB_VAULT_ROOT"/projects/*/; do
+    uv="$(seed_get BBB_VAULT_ROOT)"
+    echo "domains ($uv/projects):"
+    for d in "$uv"/projects/*/; do
       [ -d "$d" ] && echo "  $(basename "$d")"
     done
   else
@@ -330,22 +380,38 @@ case "$cmd" in
 esac
 
 [ -f "$SEED" ] || die "no seed at $SEED — run: bbb install <vault-root>"
-# shellcheck disable=SC1090
-. "$SEED"
-VAULT="${BBB_VAULT_ROOT:-}"
-[ -d "$VAULT" ] || die "vault root '$VAULT' from $SEED does not exist"
+VAULT="$(seed_get BBB_VAULT_ROOT)"
+{ [ -n "$VAULT" ] && [ -d "$VAULT" ]; } || die "vault root '$VAULT' from $SEED does not exist"
 
-# Export seed identity first so domain launches keep BBB_MACHINE_ID /
-# BBB_VAULT_ID even when root settings.local.json lacks an env block.
-[ -n "${BBB_MACHINE_ID:-}" ] && export BBB_MACHINE_ID
-[ -n "${BBB_VAULT_ID:-}" ] && export BBB_VAULT_ID
+# Seed first and authoritative: every BBB_* key in it is exported as data.
+for k in $(seed_keys); do
+  val="$(seed_get "$k")"
+  [ -z "$val" ] || export "$k=$val"
+done
 export BBB_VAULT_ROOT="$VAULT"
 
 local_json="$VAULT/.claude/settings.local.json"
 if [ -f "$local_json" ]; then
-  # Overlay any non-empty env entries from root settings.local.json without
-  # clobbering seed values with empty strings.
-  eval "$(jq -r '(.env // {}) | to_entries[] | select((.value | tostring) != "") | "export \(.key)=\(.value | @sh)"' "$local_json")"
+  # The legacy root env block may only fill BBB_* keys that are still unset.
+  # jq emits KEY=value lines (keys filtered, multi-line values dropped); they
+  # are split here, never eval'd.
+  overlay="$(jq -r '(.env // {}) | to_entries[]
+      | select(.key | test("^BBB_[A-Z0-9_]+$"))
+      | select(.value != null) | (.value | tostring) as $v
+      | select($v != "" and ($v | test("\n") | not))
+      | "\(.key)=\($v)"' "$local_json")"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    k="${line%%=*}" val="${line#*=}"
+    if seed_has "$k"; then
+      [ "$(seed_get "$k")" = "$val" ] \
+        || echo "bbb: $local_json env.$k disagrees with the seed; using the seed" >&2
+    elif [ -z "$(printenv "$k" 2>/dev/null || true)" ]; then
+      export "$k=$val"
+    fi
+  done <<OVERLAY
+$overlay
+OVERLAY
   export BBB_VAULT_ROOT="$VAULT"
 fi
 [ -n "${BBB_MACHINE_ID:-}" ] || die "BBB_MACHINE_ID unset (check $SEED or $local_json)"

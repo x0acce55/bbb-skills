@@ -76,8 +76,12 @@ sh bbb-launcher/bbb install --dry-run /path/to/vault/BBB
 Idempotent; re-run after adding a domain, editing a fragment, or pulling this
 repo. It:
 
-1. writes `~/.config/bbb/env` (the 3-line seed: `BBB_VAULT_ROOT`, `BBB_MACHINE_ID`,
-   `BBB_VAULT_ID`),
+1. writes the seed file (`$BBB_SEED_FILE`, else `$XDG_CONFIG_HOME/bbb/env`, else
+   `~/.config/bbb/env`): `BBB_VAULT_ROOT`, `BBB_MACHINE_ID`, `BBB_VAULT_ID`, plus any
+   other `BBB_*` keys already in it and `BBB_SETUP_SKILL` / `BBB_SETUP_SOURCE` carried
+   over from the root settings env. Values are single-quoted; a value containing `'`
+   or a newline is refused. The seed is authoritative for identity: legacy keys in the
+   root `settings.local.json` `env` are listed (names only) so you can remove them,
 2. generates each domain's `.claude/settings.json`, `.claude/settings.local.json`
    (with per-scope `autoMemoryDirectory` pointing to
    `<vault>/projects/<domain>/memories/<machine-id>` and `autoMemoryEnabled: true`),
@@ -95,8 +99,11 @@ See **Trust each domain once** below; until it is done the generated grants do
 not fire.
 
 `bbb` (sh) requires `jq`; `bbb.py` uses Python 3 stdlib only (no `jq` needed, works on
-Windows `prove-desktop-win` as well as macOS/Linux). Both read `BBB_MACHINE_ID` from
-the vault's `.claude/settings.local.json` or fall back to `~/.config/bbb/env`.
+Windows `prove-desktop-win` as well as macOS/Linux). On launch both read the seed
+first — parsed line by line, never sourced or eval'd, `BBB_*` keys only — and then
+let the root `.claude/settings.local.json` `env` fill only `BBB_*` keys the seed
+leaves unset; where the two disagree the seed wins, with a warning.
+`verify_setup.py` resolves the seed path the same way.
 
 ## Trust each domain once (required)
 

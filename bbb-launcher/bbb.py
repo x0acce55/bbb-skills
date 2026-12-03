@@ -41,11 +41,47 @@ SECRET_PATTERNS = (
 FORBIDDEN_ALLOW_EXACT = {"Bash(gcloud *)", "Bash(gcloud:*)"}
 
 
+# The seed is the one source of machine identity for every agent
+# (ADR-VAULT-0002). One path rule everywhere -- bbb, bbb.py, verify_setup.py:
+#   $BBB_SEED_FILE, else $XDG_CONFIG_HOME/bbb/env, else ~/.config/bbb/env.
+SEED_KEYS = ("BBB_VAULT_ROOT", "BBB_MACHINE_ID", "BBB_VAULT_ID")
+# Copied from a legacy root settings.local.json env block into the seed when
+# the seed lacks them, so the seed alone carries everything verify_setup reads.
+SEED_CARRY_KEYS = ("BBB_SETUP_SKILL", "BBB_SETUP_SOURCE")
+BBB_KEY = re.compile(r"BBB_[A-Z0-9_]+")
+
+
 def seed_path() -> Path:
+    explicit = os.environ.get("BBB_SEED_FILE")
+    if explicit:
+        return Path(explicit).expanduser()
     xdg = os.environ.get("XDG_CONFIG_HOME")
     if xdg:
         return Path(xdg) / "bbb" / "env"
     return Path.home() / ".config" / "bbb" / "env"
+
+
+def render_seed(values: dict) -> str:
+    """KEY='value' lines, identity keys first. Values are single-quoted so the
+    file stays valid for a shell that sources it; nothing here ever sources it."""
+    order = [k for k in SEED_KEYS if k in values] + sorted(k for k in values if k not in SEED_KEYS)
+    lines = []
+    for k in order:
+        v = str(values[k])
+        if "'" in v or "\n" in v or "\r" in v:
+            raise ValueError(f"{k}: value contains a quote or newline; refusing to write it")
+        lines.append(f"{k}='{v}'")
+    return "\n".join(lines) + "\n"
+
+
+def bbb_env_block(cfg: dict) -> dict:
+    """The BBB_* entries of a settings file's env block (non-empty strings only)."""
+    env = cfg.get("env") or {}
+    if not isinstance(env, dict):
+        return {}
+    return {k: str(v) for k, v in env.items()
+            if BBB_KEY.fullmatch(str(k)) and v is not None and str(v) != ""
+            and "\n" not in str(v)}
 
 
 def mask_secrets(text: str) -> str:
@@ -67,6 +103,8 @@ def claude_abs_rule_prefix(vault: Path) -> str:
 
 
 def parse_seed(path: Path) -> dict:
+    """BBB_* keys from the seed. Parsed as data, never sourced or evaluated;
+    any other key, and any line that is not KEY=value, is ignored."""
     out = {}
     if not path.is_file():
         return out
@@ -78,6 +116,8 @@ def parse_seed(path: Path) -> dict:
         k = k.strip()
         if k.startswith("export "):
             k = k[7:].strip()
+        if not BBB_KEY.fullmatch(k):
+            continue
         v = v.strip()
         if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
             v = v[1:-1]
@@ -301,23 +341,30 @@ def do_install(argv: list) -> int:
 
     local_json = vault / ".claude" / "settings.local.json"
     local_cfg = read_json(local_json)
-    local_env = local_cfg.get("env") or {}
+    local_env = bbb_env_block(local_cfg)
 
-    machine = local_env.get("BBB_MACHINE_ID") or seed_env.get("BBB_MACHINE_ID")
-    vault_id = local_env.get("BBB_VAULT_ID") or seed_env.get("BBB_VAULT_ID") or "bbb"
+    # The seed is authoritative; the root env block is a legacy fallback only.
+    machine = seed_env.get("BBB_MACHINE_ID") or local_env.get("BBB_MACHINE_ID")
+    vault_id = seed_env.get("BBB_VAULT_ID") or local_env.get("BBB_VAULT_ID") or "bbb"
     if not machine:
-        print(f"bbb: no BBB_MACHINE_ID in {local_json} or {seed}", file=sys.stderr)
+        print(f"bbb: no BBB_MACHINE_ID in {seed} or {local_json}", file=sys.stderr)
         return 1
 
     py = str(Path(sys.executable).resolve())
     print(f"  twss hook interpreter: {py}")
 
-    # 1. Seed file
-    seed_text = (
-        f"BBB_VAULT_ROOT={vault}\n"
-        f"BBB_MACHINE_ID={machine}\n"
-        f"BBB_VAULT_ID={vault_id}\n"
-    )
+    # 1. Seed file: identity first, other BBB_* seed keys kept, setup keys
+    # carried over from a legacy root env block if the seed lacks them.
+    seed_values = dict(seed_env)
+    seed_values.update(BBB_VAULT_ROOT=str(vault), BBB_MACHINE_ID=machine, BBB_VAULT_ID=vault_id)
+    for k in SEED_CARRY_KEYS:
+        if not seed_values.get(k) and local_env.get(k):
+            seed_values[k] = local_env[k]
+    try:
+        seed_text = render_seed(seed_values)
+    except ValueError as exc:
+        print(f"bbb: {exc}", file=sys.stderr)
+        return 1
     apply_or_diff(dry, seed, seed_text)
     if not dry:
         print(f"  wrote {seed}")
@@ -346,6 +393,14 @@ def do_install(argv: list) -> int:
     if isinstance(root_local.get("permissions"), dict) and "allow" in root_local["permissions"]:
         root_local["permissions"]["allow"] = clean_allow_list(root_local["permissions"]["allow"])
     apply_or_diff(dry, local_json, json.dumps(root_local, indent=2, ensure_ascii=False) + "\n")
+
+    # Install never writes an env block; report a legacy one (names only).
+    legacy = sorted(local_env)
+    if legacy:
+        differ = [k for k in legacy if k in seed_values and seed_values[k] != local_env[k]]
+        print(f"  NOTE: {local_json} env still sets {', '.join(legacy)}; the seed "
+              f"({seed}) is authoritative -- remove them by hand"
+              + (f" (disagrees with the seed: {', '.join(differ)})" if differ else ""))
 
     # 5. Shims / symlink
     write_shims(dry)
@@ -391,18 +446,23 @@ def main(argv=None) -> int:
         return 1
     vault = Path(v_str).resolve()
 
+    # Seed first and authoritative. The legacy root env block may only fill
+    # BBB_* keys that are still unset; a disagreement is reported, seed wins.
     env = dict(os.environ)
-    for k in ("BBB_VAULT_ROOT", "BBB_MACHINE_ID", "BBB_VAULT_ID"):
-        if seed_env.get(k):
-            env[k] = seed_env[k]
+    for k, v in seed_env.items():
+        if v:
+            env[k] = v
     env["BBB_VAULT_ROOT"] = str(vault)
 
     local_json = vault / ".claude" / "settings.local.json"
     if local_json.is_file():
-        local_env = (read_json(local_json).get("env") or {})
-        for k, v in local_env.items():
-            if v is not None and str(v) != "":
-                env[k] = str(v)
+        for k, v in bbb_env_block(read_json(local_json)).items():
+            if k in seed_env:
+                if seed_env[k] != v:
+                    print(f"bbb: {local_json} env.{k} disagrees with the seed; using the seed",
+                          file=sys.stderr)
+            elif not env.get(k):
+                env[k] = v
         env["BBB_VAULT_ROOT"] = str(vault)
 
     if not env.get("BBB_MACHINE_ID"):

@@ -209,6 +209,7 @@ def main():
     scenario_memlock_liveness()
     print("\nverify_setup (seed file, hostname registry, per-scope memory)")
     scenario_verify_setup()
+    scenario_verify_seed()
     print("\nsync conflict copies (one shared pattern list)")
     scenario_conflicts()
     print("\nscope folder names (rejected, never stripped)")
@@ -552,6 +553,82 @@ def scenario_verify_setup():
         r = run("verify_setup.py", vault, env=env)
         check("git vault without the settings exclusion is BAD",
               "NOT excluded from sync" in r.stdout and r.returncode != 0, r.stdout)
+
+
+def scenario_verify_seed():
+    """verify_setup reads the seed the way bbb install writes it (#5): same path
+    rule, BBB_* keys only, and the SETUP keys from env -> seed -> settings."""
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "v"
+        make_per_scope(vault)
+        write(vault / "AGENTS.md", "# agents\n")
+        write(vault / "CLAUDE.md", "@AGENTS.md\n")
+        home = Path(tmp) / "home"
+        home.mkdir()
+        xdg = Path(tmp) / "xdg"
+        write(xdg / "bbb" / "env", f"BBB_VAULT_ROOT='{vault}'\nBBB_MACHINE_ID='xdg-box'\n"
+              "BBB_VAULT_ID='test'\nBBB_SETUP_SKILL='bbb-vault-setup'\n"
+              "BBB_SETUP_SOURCE='git@example:bbb-skills'\nNOT_BBB='x'\nPATH='/evil'\n")
+        env = test_env(HOME=home, XDG_CONFIG_HOME=xdg)
+        env.pop("BBB_SEED_FILE")
+        elsewhere = Path(tmp) / "elsewhere"
+        elsewhere.mkdir()
+
+        r = run("verify_setup.py", "--json", env=env, cwd=elsewhere)
+        try:
+            res = json.loads(r.stdout)
+        except json.JSONDecodeError:
+            res = {}
+        check("verify_setup finds the seed under $XDG_CONFIG_HOME like bbb install",
+              res.get("vault_found") and res.get("machine_id") == "xdg-box", r.stdout + r.stderr)
+
+        r = run("verify_setup.py", vault, env=env)
+        o = r.stdout
+        check("BBB_SETUP_SKILL is read from the seed",
+              "setup skill declared as 'bbb-vault-setup'" in o and "from seed file" in o, o)
+        check("BBB_SETUP_SOURCE is read from the seed",
+              "setup skill source recorded" in o and "BBB_SETUP_SOURCE not set" not in o, o)
+
+        r = run("verify_setup.py", vault, env={**env, "BBB_SETUP_SKILL": "from-env"})
+        check("environment beats the seed for BBB_SETUP_SKILL",
+              "setup skill declared as 'from-env'" in r.stdout, r.stdout)
+
+        write(xdg / "bbb" / "env", f"BBB_VAULT_ROOT='{vault}'\nBBB_MACHINE_ID='xdg-box'\n")
+        write(vault / ".claude" / "settings.local.json",
+              json.dumps({"env": {"BBB_SETUP_SKILL": "legacy-skill"}}))
+        r = run("verify_setup.py", vault, env=env)
+        check("legacy settings env still supplies BBB_SETUP_SKILL last",
+              "setup skill declared as 'legacy-skill'" in r.stdout
+              and "from settings.local.json env" in r.stdout, r.stdout)
+        (vault / ".claude" / "settings.local.json").unlink()
+        r = run("verify_setup.py", vault, env=env)
+        check("no BBB_SETUP_SKILL anywhere is a warning naming the seed",
+              "BBB_SETUP_SKILL not declared" in r.stdout and "seed file" in r.stdout, r.stdout)
+
+        explicit = Path(tmp) / "explicit-env"
+        explicit.write_text(f"BBB_VAULT_ROOT={vault}\nBBB_MACHINE_ID=explicit-box\n")
+        r = run("verify_setup.py", "--json", env={**env, "BBB_SEED_FILE": str(explicit)},
+                cwd=elsewhere)
+        check("$BBB_SEED_FILE beats $XDG_CONFIG_HOME",
+              '"machine_id": "explicit-box"' in r.stdout, r.stdout)
+
+    sys.path.insert(0, str(SCRIPTS))
+    import verify_setup
+    with tempfile.TemporaryDirectory() as tmp:
+        seed = Path(tmp) / "env"
+        seed.write_text("BBB_MACHINE_ID='box'\nexport BBB_VAULT_ID=\"v\"\nPATH=/evil\n"
+                        "LD_PRELOAD=/x.so\nbbb_lower=no\n# BBB_COMMENT=no\n")
+        saved = os.environ.get("BBB_SEED_FILE")
+        os.environ["BBB_SEED_FILE"] = str(seed)
+        try:
+            got = verify_setup.read_seed()
+        finally:
+            if saved is None:
+                os.environ.pop("BBB_SEED_FILE", None)
+            else:
+                os.environ["BBB_SEED_FILE"] = saved
+        check("read_seed keeps only BBB_* keys",
+              got == {"BBB_MACHINE_ID": "box", "BBB_VAULT_ID": "v"}, got)
 
 
 def scenario_conflicts():

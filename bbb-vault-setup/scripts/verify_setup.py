@@ -9,12 +9,18 @@ Resolution order for the vault root (ADR-VAULT-0002):
     2. $BBB_VAULT_ROOT
     3. walking up from the current directory to the first folder holding both
        .obsidian/ and BBB.md
-    4. BBB_VAULT_ROOT in the seed file, ~/.config/bbb/env
+    4. BBB_VAULT_ROOT in the seed file: $BBB_SEED_FILE, else
+       $XDG_CONFIG_HOME/bbb/env, else ~/.config/bbb/env (the rule bbb install uses)
+
+The seed is parsed, never sourced, and only BBB_* keys are read from it.
 
 Resolution order for the machine ID:
     1. $BBB_MACHINE_ID
     2. BBB_MACHINE_ID in the seed file
     3. env.BBB_MACHINE_ID in the vault's .claude/settings.local.json (legacy)
+
+BBB_SETUP_SKILL / BBB_SETUP_SOURCE resolve the same way: environment, then the
+seed, then the legacy settings env block.
 
 The hostname is a cross-check only: machines/machines.md carries a
 `- Hostname: <name>` line under each `## <machine-id>` heading, and a mismatch
@@ -73,13 +79,23 @@ class Report:
         return "\n".join(out)
 
 
+BBB_KEY = re.compile(r"BBB_[A-Z0-9_]+")
+
+
 def seed_path() -> Path:
+    """$BBB_SEED_FILE, else $XDG_CONFIG_HOME/bbb/env, else ~/.config/bbb/env."""
     explicit = os.environ.get("BBB_SEED_FILE")
-    return Path(explicit).expanduser() if explicit else Path.home() / ".config" / "bbb" / "env"
+    if explicit:
+        return Path(explicit).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "bbb" / "env"
+    return Path.home() / ".config" / "bbb" / "env"
 
 
 def read_seed():
-    """KEY=value lines from the seed file (`export ` prefix and quotes allowed)."""
+    """BBB_* KEY=value lines from the seed file (`export ` prefix and quotes
+    allowed). Anything else in the file is ignored, never evaluated."""
     path = seed_path()
     out = {}
     if not path.is_file():
@@ -91,7 +107,10 @@ def read_seed():
         if line.startswith("export "):
             line = line[len("export "):]
         key, _, value = line.partition("=")
-        out[key.strip()] = value.strip().strip('"').strip("'")
+        key = key.strip()
+        if not BBB_KEY.fullmatch(key):
+            continue
+        out[key] = value.strip().strip('"').strip("'")
     return out
 
 
@@ -236,8 +255,8 @@ def main() -> int:
         else:
             print(report.render())
             print()
-            print("The vault could not be located. Set BBB_VAULT_ROOT in")
-            print(".claude/settings.local.json, or run the bbb-vault-setup skill.")
+            print(f"The vault could not be located. Set BBB_VAULT_ROOT in the seed file")
+            print(f"{seed_path()} (bbb install writes it), or run the bbb-vault-setup skill.")
         return 5
 
     ok, detail = looks_like_vault(root)
@@ -286,7 +305,7 @@ def main() -> int:
             report.add(WARN, "machine ID sources disagree",
                        "; ".join(f"{src}={val}" for src, val in found))
     else:
-        report.add(BAD, "no machine ID", "set BBB_MACHINE_ID in ~/.config/bbb/env "
+        report.add(BAD, "no machine ID", f"set BBB_MACHINE_ID in the seed file {seed_path()} "
                    "(bbb install writes it); this machine is unregistered")
     if not seed_path().is_file():
         report.add(WARN, "no seed file", f"{seed_path()} -- agents other than Claude Code "
@@ -361,16 +380,25 @@ def main() -> int:
         report.add(WARN, "BBB_VAULT_ID not set",
                    "with multiple vaults, session tooling cannot tell them apart (ADR-0019)")
 
-    skill = env.get("BBB_SETUP_SKILL")
-    source = env.get("BBB_SETUP_SOURCE")
+    def setup_key(key):
+        """Environment, then the seed, then the legacy settings env block."""
+        for src, val in (("environment", os.environ.get(key)), ("seed file", seed.get(key)),
+                         ("settings.local.json env", env.get(key))):
+            if val:
+                return val, src
+        return None, None
+
+    skill, skill_src = setup_key("BBB_SETUP_SKILL")
+    source, source_src = setup_key("BBB_SETUP_SOURCE")
     if skill:
-        report.add(OK, f"setup skill declared as '{skill}'")
+        report.add(OK, f"setup skill declared as '{skill}'", f"from {skill_src}")
     else:
-        report.add(WARN, "env.BBB_SETUP_SKILL not declared")
+        report.add(WARN, "BBB_SETUP_SKILL not declared",
+                   f"not in the environment, the seed file {seed_path()}, or settings env")
     if source:
-        report.add(OK, "setup skill source recorded", source)
+        report.add(OK, "setup skill source recorded", f"{source} (from {source_src})")
     else:
-        report.add(WARN, "env.BBB_SETUP_SOURCE not set",
+        report.add(WARN, "BBB_SETUP_SOURCE not set",
                    "set this once the skill is published to git")
 
     if (root / ".git").exists() or (root / ".gitignore").exists():

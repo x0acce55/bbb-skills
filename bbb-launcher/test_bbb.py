@@ -90,9 +90,9 @@ for runner_name, cmd_prefix in [("bbb (sh)", ["sh", str(BBB_SH)]), ("bbb.py", [s
     seed = xdg / "bbb" / "env"
     seed_txt = seed.read_text(encoding="utf-8") if seed.exists() else ""
     check(f"{runner_name}: seed has BBB_VAULT_ROOT, BBB_MACHINE_ID, BBB_VAULT_ID",
-          f"BBB_VAULT_ROOT={vault.resolve()}" in seed_txt
-          and "BBB_MACHINE_ID=test-box" in seed_txt
-          and "BBB_VAULT_ID=bbb" in seed_txt)
+          f"BBB_VAULT_ROOT='{vault.resolve()}'" in seed_txt
+          and "BBB_MACHINE_ID='test-box'" in seed_txt
+          and "BBB_VAULT_ID='bbb'" in seed_txt, seed_txt)
 
     # Root settings
     root_local = json.loads((vault / ".claude/settings.local.json").read_text())
@@ -181,6 +181,130 @@ for runner_name, cmd_prefix in [("bbb (sh)", ["sh", str(BBB_SH)]), ("bbb.py", [s
         check("bbb (sh): admin prints no-memory reminder to stderr",
               ap.returncode == 0 and ADMIN_REMINDER in ap.stderr,
               ap.stderr)
+
+# ---------------------------------------------------------------- seed (#5)
+# One path rule ($BBB_SEED_FILE > $XDG_CONFIG_HOME > ~/.config), the seed wins
+# over the root env block, only BBB_* keys are overlaid, nothing is sourced or
+# eval'd, and values are written quoted.
+
+FAKE_CLAUDE = (
+    "#!/bin/sh\n"
+    "env | grep -E '^(BBB_|EVIL)' | sort\n"
+)
+
+
+def seed_env_for(tmp, vault, seed_file):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("BBB_") and k not in ("EVIL", "XDG_CONFIG_HOME")}
+    env["XDG_CONFIG_HOME"] = str(tmp / "xdg-unused")
+    env["BBB_SEED_FILE"] = str(seed_file)
+    env["BBB_BIN_DIR"] = str(tmp / "bin")
+    (tmp / "bin").mkdir(exist_ok=True)
+    fbin = tmp / "fakebin"
+    fbin.mkdir(exist_ok=True)
+    fc = fbin / "claude"
+    fc.write_text(FAKE_CLAUDE)
+    fc.chmod(0o755)
+    env["PATH"] = f"{fbin}:{env['PATH']}"
+    env["BBB_CLAUDE_BIN"] = str(fc)
+    return env
+
+
+def launched_env(stdout):
+    out = {}
+    for line in stdout.splitlines():
+        k, sep, v = line.partition("=")
+        if sep:
+            out[k] = v
+    return out
+
+
+for runner_name, cmd_prefix in [("bbb (sh)", ["sh", str(BBB_SH)]),
+                                ("bbb.py", [sys.executable, str(BBB_PY)])]:
+    print(f"\n=== Seed hardening: {runner_name} ===")
+    tmp, vault, _xdg = make_vault()
+    seed = tmp / "custom" / "seed.env"
+    marker = tmp / "PWNED"
+    env = seed_env_for(tmp, vault, seed)
+
+    # BBB_SEED_FILE wins over XDG_CONFIG_HOME for install.
+    p = subprocess.run([*cmd_prefix, "install", str(vault)], capture_output=True, text=True, env=env)
+    check(f"{runner_name}: install writes the seed at $BBB_SEED_FILE",
+          p.returncode == 0 and seed.is_file()
+          and not (tmp / "xdg-unused" / "bbb" / "env").exists(), p.stdout + p.stderr)
+    check(f"{runner_name}: install reports legacy root env BBB_* keys (names only)",
+          "NOTE:" in p.stdout and "BBB_MACHINE_ID" in p.stdout and "test-box" not in
+          p.stdout.split("NOTE:")[1].split("\n")[0], p.stdout)
+    root_local = json.loads((vault / ".claude/settings.local.json").read_text())
+    check(f"{runner_name}: install leaves the existing root env block in place",
+          root_local.get("env", {}).get("BBB_MACHINE_ID") == "test-box")
+
+    # The seed wins: seed says seed-box, root env says test-box.
+    seed.write_text(
+        f"# comment line\nexport BBB_VAULT_ROOT=\"{vault.resolve()}\"\n"
+        "BBB_MACHINE_ID='seed-box'\n"
+        "BBB_VAULT_ID=bbb\n"
+        f"BBB_EXTRA=$(touch {marker})\n"
+        f"NOT_BBB=1; touch {marker}\n"
+        "garbage line without equals\n"
+        "BBB_SETUP_SOURCE='from-seed'\n")
+    cfg = json.loads((vault / ".claude/settings.local.json").read_text())
+    cfg["env"] = {
+        "BBB_MACHINE_ID": "root-box",
+        "BBB_FROM_ROOT": "filled",
+        "EVIL": "should-not-overlay",
+        f"A=1; touch {marker}; B": "x",
+        "BBB_SETUP_SKILL": "bbb-vault-setup",
+    }
+    (vault / ".claude/settings.local.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+    lp = subprocess.run([*cmd_prefix, "audacy"], capture_output=True, text=True, env=env)
+    got = launched_env(lp.stdout)
+    check(f"{runner_name}: launch reads the seed at $BBB_SEED_FILE",
+          lp.returncode == 0 and got.get("BBB_VAULT_ROOT") == str(vault.resolve()),
+          lp.stdout + lp.stderr)
+    check(f"{runner_name}: known-bad root env BBB_MACHINE_ID loses to the seed",
+          got.get("BBB_MACHINE_ID") == "seed-box", got)
+    check(f"{runner_name}: the disagreement is reported on stderr",
+          "disagrees with the seed" in lp.stderr, lp.stderr)
+    check(f"{runner_name}: root env fills a BBB_* key the seed lacks",
+          got.get("BBB_FROM_ROOT") == "filled", got)
+    check(f"{runner_name}: known-bad non-BBB root env key is not overlaid",
+          "EVIL" not in got, got)
+    check(f"{runner_name}: known-bad seed value $(...) is data, never executed",
+          not marker.exists() and got.get("BBB_EXTRA", "").startswith("$(touch"), got)
+    check(f"{runner_name}: known-bad non-BBB seed line is ignored", "NOT_BBB" not in got, got)
+
+    # Install again: seed-first machine, extra seed keys kept, setup keys carried.
+    p = subprocess.run([*cmd_prefix, "install", str(vault)], capture_output=True, text=True, env=env)
+    txt = seed.read_text() if seed.is_file() else ""
+    check(f"{runner_name}: install takes the machine from the seed, not the root env",
+          p.returncode == 0 and "BBB_MACHINE_ID='seed-box'" in txt, p.stdout + p.stderr + txt)
+    check(f"{runner_name}: install keeps other BBB_* seed keys, quoted",
+          "BBB_SETUP_SOURCE='from-seed'" in txt and "BBB_EXTRA='$(touch" in txt, txt)
+    check(f"{runner_name}: install carries BBB_SETUP_SKILL from the root env into the seed",
+          "BBB_SETUP_SKILL='bbb-vault-setup'" in txt, txt)
+    check(f"{runner_name}: install drops non-BBB seed lines", "NOT_BBB" not in txt, txt)
+    check(f"{runner_name}: nothing was executed during install", not marker.exists())
+
+    # A value single quotes cannot hold is refused, not written.
+    cfg["env"] = {"BBB_MACHINE_ID": "it's-bad"}
+    (vault / ".claude/settings.local.json").write_text(json.dumps(cfg), encoding="utf-8")
+    seed.unlink()
+    p = subprocess.run([*cmd_prefix, "install", str(vault)], capture_output=True, text=True, env=env)
+    check(f"{runner_name}: known-bad quote in a seed value is refused",
+          p.returncode != 0 and not seed.exists(), p.stdout + p.stderr)
+
+    # Without BBB_SEED_FILE the XDG path is used.
+    env2 = dict(env)
+    env2.pop("BBB_SEED_FILE")
+    cfg["env"] = {"BBB_MACHINE_ID": "xdg-box"}
+    (vault / ".claude/settings.local.json").write_text(json.dumps(cfg), encoding="utf-8")
+    p = subprocess.run([*cmd_prefix, "install", str(vault)], capture_output=True, text=True, env=env2)
+    xseed = tmp / "xdg-unused" / "bbb" / "env"
+    check(f"{runner_name}: known-good: no $BBB_SEED_FILE falls back to $XDG_CONFIG_HOME/bbb/env",
+          p.returncode == 0 and xseed.is_file() and "xdg-box" in xseed.read_text(),
+          p.stdout + p.stderr)
 
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)
