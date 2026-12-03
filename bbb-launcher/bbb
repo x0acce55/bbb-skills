@@ -100,9 +100,27 @@ apply_or_diff() {
 
 # ---------------------------------------------------------------- generation
 
+abs_rule_prefix() {
+  # Vault root -> Claude Code's absolute rule prefix. Claude Code matches rules
+  # against POSIX-normalised paths, so a drive path C:/x or C:\x is //c/x; a
+  # //C:/x rule never matches (same rule as bbb.py claude_abs_rule_prefix).
+  p="$(printf '%s' "$1" | tr '\\' '/')"
+  case "$p" in
+    [A-Za-z]:*)
+      drive="$(printf '%s' "$p" | cut -c1 | tr 'A-Z' 'a-z')"
+      rest="$(printf '%s' "$p" | cut -c3- | sed 's#^/*##')"
+      out="$(printf '//%s/%s' "$drive" "$rest" | sed 's#/*$##')" ;;
+    //*) return 1 ;;
+    /*) out="$(printf '/%s' "$p" | sed 's#/*$##')" ;;
+    *) return 1 ;;
+  esac
+  printf '%s' "$out"
+}
+
 gen_domain_config() {
   # $1 = vault root, $2 = machine id, $3 = domain name, $4 = interpreter, $5 = dry_run
   v="$1" m="$2" d="$3" py="$4" dry="$5"
+  vp="$(abs_rule_prefix "$v")" || die "cannot form a Claude Code absolute rule for $v (UNC or relative path)"
   ddir="$v/projects/$d"
   frag="$LAUNCHER_DIR/domains/$d.json"
   [ -f "$frag" ] || frag=/dev/null
@@ -115,7 +133,7 @@ gen_domain_config() {
   # settings (hooks), plus tier guardrails (denies, sandbox). Per-scope
   # autoMemoryDirectory is placed in settings.local.json (per-machine file,
   # respected by Claude Code's security contract).
-  jq -n --arg v "$v" --arg d "$d" --arg py "$py" '
+  jq -n --arg v "$v" --arg vp "$vp" --arg d "$d" --arg py "$py" '
     def gov: ["decisions/**", "context/**", ".claude/**",
               "AGENTS.md", "CLAUDE.md", "BBB.md"];
     {
@@ -125,12 +143,12 @@ gen_domain_config() {
           # Edit(path) covers Edit and Write tools; does not bind Bash (ADR-0044).
           # Domain sessions may draft ADRs in their own projects/<d>/decisions/
           # ledger (ADR-0064), while root decisions/ remains vault-root only.
-          (gov | map("Edit(/\($v)/\(.))"))
-          + ["Edit(/\($v)/projects/\($d)/.claude/**)"]
+          (gov | map("Edit(\($vp)/\(.))"))
+          + ["Edit(\($vp)/projects/\($d)/.claude/**)"]
           + ["Read(**/.env)", "Read(**/*.pem)", "Read(**/*.key)"]
         ),
         # Exact path for the twss proposal queue (ADR-0043).
-        allow: ["Edit(/\($v)/projects/\($d)/.twss-queue.txt)"]
+        allow: ["Edit(\($vp)/projects/\($d)/.twss-queue.txt)"]
       },
       sandbox: { enabled: true, autoAllowBashIfSandboxed: false },
       hooks: {

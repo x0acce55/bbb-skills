@@ -306,5 +306,40 @@ for runner_name, cmd_prefix in [("bbb (sh)", ["sh", str(BBB_SH)]),
           p.returncode == 0 and xseed.is_file() and "xdg-box" in xseed.read_text(),
           p.stdout + p.stderr)
 
+# ---- #4: absolute rule prefix (Claude Code normalises C:\\x to /c/x) ----
+print("\nabsolute rule prefix (#4; canary on prove-desktop-win still pending)")
+sys.path.insert(0, str(LAUNCHER_DIR))
+import bbb as bbb_mod  # noqa: E402
+
+RULE_CASES = [
+    ("/Users/j/BBB", "//Users/j/BBB"),
+    ("/Users/j/BBB/", "//Users/j/BBB"),
+    ("C:\\Users\\j\\BBB", "//c/Users/j/BBB"),
+    ("C:/Users/j/BBB", "//c/Users/j/BBB"),
+    ("D:\\Obsidian\\big-beautiful-brain\\BBB", "//d/Obsidian/big-beautiful-brain/BBB"),
+    ("/c/Users/j/BBB", "//c/Users/j/BBB"),
+]
+sh_fn = subprocess.run(["sed", "-n", "/^abs_rule_prefix() {/,/^}/p", str(BBB_SH)],
+                       capture_output=True, text=True).stdout
+check("bbb (sh): abs_rule_prefix function found", "abs_rule_prefix()" in sh_fn)
+for raw, want in RULE_CASES:
+    got = bbb_mod.claude_abs_rule_prefix(raw)
+    check(f"bbb.py: rule prefix {raw!r} -> {want}", got == want, got)
+    r = subprocess.run(["sh", "-c", sh_fn + '\nabs_rule_prefix "$1"', "sh", raw],
+                       capture_output=True, text=True)
+    check(f"bbb (sh): rule prefix {raw!r} -> {want}", r.stdout == want, r.stdout + r.stderr)
+check("known-bad: no generated prefix keeps the drive colon",
+      all(":" not in bbb_mod.claude_abs_rule_prefix(raw) for raw, _ in RULE_CASES))
+for raw in ("//server/share/BBB", "\\\\server\\share\\BBB", "BBB"):
+    try:
+        bbb_mod.claude_abs_rule_prefix(raw)
+        refused = False
+    except ValueError:
+        refused = True
+    check(f"bbb.py: refuses {raw!r}", refused)
+    r = subprocess.run(["sh", "-c", sh_fn + '\nabs_rule_prefix "$1"', "sh", raw],
+                       capture_output=True, text=True)
+    check(f"bbb (sh): refuses {raw!r}", r.returncode != 0 and not r.stdout, r.stdout)
+
 print(f"\n{PASS} passed, {FAIL} failed")
 sys.exit(1 if FAIL else 0)

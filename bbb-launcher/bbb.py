@@ -94,12 +94,34 @@ def fwd(p) -> str:
     return str(p).replace("\\", "/")
 
 
-def claude_abs_rule_prefix(vault: Path) -> str:
-    """Format vault root for Claude Code's Edit(//abs/path) rule syntax."""
+DRIVE_PATH = re.compile(r"^([A-Za-z]):/*(.*)$")
+
+
+def claude_abs_rule_prefix(vault) -> str:
+    """Format the vault root for Claude Code's Edit(//abs/path) rule syntax.
+
+    Claude Code matches permission rules against POSIX-normalised paths: on
+    Windows, C:\\Users\\j becomes /c/Users/j, so the absolute rule is
+    //c/Users/j/... A //C:/... rule never matches, which would leave every
+    governance deny dead on a Windows machine.
+
+      /Users/j/BBB        -> //Users/j/BBB
+      C:\\Users\\j\\BBB     -> //c/Users/j/BBB
+      C:/Users/j/BBB      -> //c/Users/j/BBB
+      /c/Users/j/BBB      -> //c/Users/j/BBB   (Git Bash / MSYS form)
+
+    A UNC or relative path cannot be expressed reliably, so it is refused.
+    """
     s = fwd(vault)
+    m = DRIVE_PATH.match(s)
+    if m:
+        return f"//{m.group(1).lower()}/{m.group(2)}".rstrip("/")
+    if s.startswith("//"):
+        raise ValueError(f"cannot form a Claude Code absolute rule for UNC path {s!r}; "
+                         "map the share to a drive letter")
     if s.startswith("/"):
-        return "/" + s  # -> //Users/...
-    return "//" + s     # Windows drive path -> //C:/...
+        return ("/" + s).rstrip("/")
+    raise ValueError(f"cannot form a Claude Code absolute rule for relative path {s!r}")
 
 
 def parse_seed(path: Path) -> dict:
