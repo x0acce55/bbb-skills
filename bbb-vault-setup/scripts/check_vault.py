@@ -85,7 +85,8 @@ def as_list(value):
 
 def cross_scope_citations(notes):
     """['<rel> <where> cites <ref>, an ADR of scope <OTHER>'] for notes under
-    projects/<domain>/ that cite another scope's ADR, in decisions: or a body link.
+    projects/<domain>/ that cite another scope's ADR, in decisions:, an ADR's
+    supersedes: / superseded_by:, or a body link.
     Notes in a folder that cannot name a scope are skipped (reported as item 12)."""
     out = []
     generated = re.compile(re.escape(INDEX_START) + ".*?" + re.escape(INDEX_END), re.DOTALL)
@@ -97,7 +98,9 @@ def cross_scope_citations(notes):
             own = scope_name(rel.parts[1])
         except ScopeNameError:
             continue
-        refs = [("decisions:", clean_ref(d)) for d in as_list((fm or {}).get("decisions"))]
+        refs = [(f"{field}:", clean_ref(d))
+                for field in ("decisions", "supersedes", "superseded_by")
+                for d in as_list((fm or {}).get(field))]
         # The body only: frontmatter is read as decisions:, and a generated index
         # block lists whatever sits in the ledger (misplaced ADRs are item 9).
         body = generated.sub("", frontmatter.sub("", text, count=1))

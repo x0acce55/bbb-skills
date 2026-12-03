@@ -875,6 +875,11 @@ def scenario_cross_scope():
              "See [[projects/audacy/decisions/ADR-AUDACY-0001-scoped]].\n")
         note(vault / "context" / "root-note.md", "BBB", "personal", "",
              "Root notes are not a scope: [[ADR-AUDACY-0001-scoped]].\n")
+        write(vault / "projects" / "audacy" / "decisions" / "ADR-AUDACY-0002-supersedes.md",
+              "---\ntype: adr\nstatus: accepted\nsummary: Supersedes across scopes.\n"
+              "up: \"[[audacy-decisions]]\"\nsupersedes: ADR-PROVE-0001\n"
+              "superseded_by: \"[[ADR-PERSONAL-0003-later]]\"\naffects: []\n"
+              "created: 2026-08-25\nupdated: 2026-08-25\n---\n\n# Supersedes\n\nBody.\n")
         run("build_index.py", vault)
         cv = run("check_vault.py", vault)
         o = cv.stdout
@@ -887,7 +892,11 @@ def scenario_cross_scope():
         check("notes outside projects/ are not a scope and are not reported",
               "root-note" not in o.split(title)[-1], o)
         check("check_vault exits 1 on cross-scope citations", cv.returncode == 1, o)
-        check("three cross-scope citations counted", f"3 {title}" in o, o)
+        check("known-bad: an ADR's supersedes: naming another scope's ADR is reported",
+              "ADR-AUDACY-0002-supersedes.md supersedes: cites ADR-PROVE-0001" in o, o)
+        check("known-bad: an ADR's superseded_by: naming another scope's ADR is reported",
+              "ADR-AUDACY-0002-supersedes.md superseded_by: cites ADR-PERSONAL-0003-later" in o, o)
+        check("five cross-scope citations counted", f"5 {title}" in o, o)
 
 
 if __name__ == "__main__":
