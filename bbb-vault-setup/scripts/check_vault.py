@@ -33,7 +33,9 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from build_index import parse_frontmatter, SKIP_NAMES, is_exempt  # noqa: E402
+from build_index import (  # noqa: E402
+    parse_frontmatter, SKIP_NAMES, CONFLICT_PATTERNS, is_conflict, is_exempt,
+)
 from adr_ids import Ledger, KNOWN_LEGACY_DUPLICATES, clean_ref, is_adr_stem  # noqa: E402
 import memlock  # noqa: E402
 
@@ -50,12 +52,8 @@ def strip_code(text: str) -> str:
     user to ignore the checker.
     """
     return CODE_SPAN.sub("", FENCE.sub("", text))
-CONFLICT_PATTERNS = (
-    "conflicted copy",
-    ".sync-conflict-",
-    "conflicted-copy",
-    " (case conflict)",
-)
+
+
 NO_UP_REQUIRED = {"context", "daily"}
 
 
@@ -66,7 +64,7 @@ def iter_notes(vault: Path):
             continue
         if path.name in SKIP_NAMES:
             continue
-        if any(pat in path.name.lower() for pat in CONFLICT_PATTERNS):
+        if is_conflict(path):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         yield path, rel, text, parse_frontmatter(text)
@@ -194,8 +192,7 @@ def main():
     for path in sorted(vault.rglob("*")):
         if not path.is_file():
             continue
-        low = path.name.lower()
-        if any(pat in low for pat in CONFLICT_PATTERNS):
+        if is_conflict(path):
             conflicts.append(path.relative_to(vault))
     section("SYNC CONFLICT FILES (merge by hand, do not delete)", conflicts, str)
 

@@ -207,6 +207,8 @@ def main():
     scenario_memlock()
     print("\nverify_setup (seed file, hostname registry, per-scope memory)")
     scenario_verify_setup()
+    print("\nsync conflict copies (one shared pattern list)")
+    scenario_conflicts()
     shutil.rmtree(ISOLATION, ignore_errors=True)
 
     print()
@@ -471,6 +473,42 @@ def scenario_verify_setup():
         r = run("verify_setup.py", vault, env=env)
         check("git vault without the settings exclusion is BAD",
               "NOT excluded from sync" in r.stdout and r.returncode != 0, r.stdout)
+
+
+def scenario_conflicts():
+    """check_vault reports exactly the conflict copies build_index skips (#13)."""
+    sys.path.insert(0, str(SCRIPTS))
+    import build_index
+    import check_vault
+    import health_report
+    check("check_vault uses build_index's pattern list, not its own copy",
+          check_vault.CONFLICT_PATTERNS is build_index.CONFLICT_PATTERNS)
+    check("health_report has no private pattern list",
+          "CONFLICT_PATTERNS" not in Path(health_report.__file__).read_text(encoding="utf-8"))
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "v"
+        make_vault(vault)
+        pod = vault / "projects" / "audacy" / "podcast"
+        names = ("Podcast-notes (Case Conflict).md", "ingest (conflicted copy 2026-12-01).md",
+                 "ingest.sync-conflict-20261201-abc.md")
+        for name in names:
+            note(pod / name, "podcast", "audacy", "project: podcast\n")
+        note(pod / "real-note.md", "podcast", "audacy", "project: podcast\n")
+        r = run("build_index.py", vault)
+        idx = (pod / "podcast.md").read_text(encoding="utf-8")
+        check("known-good: an ordinary note is indexed", "[[real-note]]" in idx, idx)
+        for name in names:
+            check(f"known-bad: build_index skips {name!r}",
+                  Path(name).stem not in idx, idx + r.stdout)
+        cv = run("check_vault.py", vault)
+        for name in names:
+            check(f"known-bad: check_vault reports {name!r} as a conflict",
+                  "SYNC CONFLICT FILES" in cv.stdout and name in cv.stdout, cv.stdout)
+        for name in names:
+            (pod / name).unlink()
+        run("build_index.py", vault)
+        cv = run("check_vault.py", vault)
+        check("known-good: clean once the copies are merged", cv.returncode == 0, cv.stdout)
 
 
 if __name__ == "__main__":

@@ -43,7 +43,14 @@ HOME_NAME = "BBB.md"  # pinned regardless of the vault folder's name (ADR-0015)
 SKIP_NAMES = {"CLAUDE.md", "CLAUDE.local.md", "AGENTS.md", "MEMORY.md"}
 # Sync clients leave these behind. They are not notes and must never be indexed --
 # indexing one would link the vault to a file the user is about to delete.
-CONFLICT_PATTERNS = ("conflicted copy", ".sync-conflict-", "conflicted-copy")
+# The one list: check_vault and health_report import it from here, so a file the
+# checker reports as a conflict is always one the generator skips.
+#   "conflicted copy"   Dropbox / Obsidian Sync ("note (conflicted copy 2026-...)")
+#   ".sync-conflict-"   Syncthing
+#   "conflicted-copy"   slugified variants
+#   " (case conflict)"  Dropbox on case-insensitive filesystems
+CONFLICT_PATTERNS = ("conflicted copy", ".sync-conflict-", "conflicted-copy",
+                     " (case conflict)")
 # Folders under a domain that are not projects: the scope's ADR ledger and the
 # per-scope memory buffers (projects/<domain>/memories/<machine-id>/).
 NON_PROJECT_DIRS = {"decisions", "memories"}

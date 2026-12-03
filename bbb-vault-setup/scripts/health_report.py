@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from build_index import (  # noqa: E402
-    parse_frontmatter, SKIP_NAMES, CONFLICT_PATTERNS, NON_PROJECT_DIRS, is_exempt,
+    parse_frontmatter, SKIP_NAMES, NON_PROJECT_DIRS, is_conflict, is_exempt,
 )
 from adr_ids import Ledger  # noqa: E402
 
@@ -71,7 +71,7 @@ def collect(vault):
         rel = path.relative_to(vault)
         if is_exempt(rel) or path.name in SKIP_NAMES:
             continue
-        if any(pat in path.name.lower() for pat in CONFLICT_PATTERNS):
+        if is_conflict(path):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         notes.append((path, rel, text, parse_frontmatter(text)))
