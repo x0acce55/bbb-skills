@@ -5,6 +5,3 @@
 # Sync client debris. Merge by hand, then delete.
 *conflicted copy*
 *.sync-conflict-*
-
-# Transient lock
-memories/.lock.json

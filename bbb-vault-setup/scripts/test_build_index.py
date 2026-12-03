@@ -371,6 +371,9 @@ def scenario_per_scope():
         cv = run("check_vault.py", vault)
         check("retired memories/.lock.json is reported",
               cv.returncode == 1 and "retired synced lock" in cv.stdout, cv.stdout)
+        gi = (SCRIPTS.parent / "assets" / "gitignore").read_text(encoding="utf-8")
+        check("assets/gitignore does not list the retired memories/.lock.json",
+              ".lock.json" not in gi, gi)
 
 
 def scenario_memlock():
