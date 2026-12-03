@@ -7,11 +7,17 @@ Reports, in order of how much trouble each one causes:
   2. Notes missing frontmatter or a summary  - invisible to the scanning pass
   3. Notes missing an up: link               - dead end when clicking through
   4. ADR cross-reference asymmetry           - a decision traceable one way only
-  5. Duplicate note basenames                - ambiguous [[wikilink]] resolution
-  6. Broken links                            - [[target]] with no matching file
-  7. Index drift                             - folder contents not in the index
-  8. ADR numbering gaps and duplicates
-  9. Stale memory lock                       - a crashed session still holding it
+  5. Ambiguous ADR citations                 - a bare ID that several ADRs carry
+  6. Duplicate note basenames                - ambiguous [[wikilink]] resolution
+  7. Broken links                            - [[target]] with no matching file
+  8. Frontmatter placement mismatches
+  9. Duplicate and misplaced ADR IDs         - same ID twice, or ID in the wrong ledger
+ 10. Index drift                             - folder contents not in the index
+ 11. Stale distillation lock                 - a crashed session still holding it
+
+ADRs live in one ledger per scope (adr_ids.py) and are keyed by full filename
+stem. Gaps in a series are fine; a letter suffix (ADR-AUDACY-0012b) repairs a
+collision. memories/ at any depth, dot-files and dot-folders are not notes.
 
 Exit code is 0 when clean, 1 when anything is reported.
 
@@ -27,7 +33,9 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
-from build_index import parse_frontmatter, SKIP_NAMES  # noqa: E402
+from build_index import parse_frontmatter, SKIP_NAMES, is_exempt  # noqa: E402
+from adr_ids import Ledger, KNOWN_LEGACY_DUPLICATES, clean_ref, is_adr_stem  # noqa: E402
+import memlock  # noqa: E402
 
 LINK = re.compile(r"\[\[([^\]|#]+)")
 FENCE = re.compile(r"```.*?```", re.DOTALL)
@@ -42,7 +50,6 @@ def strip_code(text: str) -> str:
     user to ignore the checker.
     """
     return CODE_SPAN.sub("", FENCE.sub("", text))
-EXEMPT_DIRS = {"memories", ".claude", ".obsidian", ".git", ".trash"}
 CONFLICT_PATTERNS = (
     "conflicted copy",
     ".sync-conflict-",
@@ -55,7 +62,7 @@ NO_UP_REQUIRED = {"context", "daily"}
 def iter_notes(vault: Path):
     for path in sorted(vault.rglob("*.md")):
         rel = path.relative_to(vault)
-        if any(part in EXEMPT_DIRS for part in rel.parts):
+        if is_exempt(rel):
             continue
         if path.name in SKIP_NAMES:
             continue
@@ -69,11 +76,6 @@ def as_list(value):
     if not value:
         return []
     return [value] if isinstance(value, str) else list(value)
-
-
-def adr_id(stem: str):
-    m = re.match(r"(ADR-\d{4})", stem)
-    return m.group(1) if m else None
 
 
 def main():
@@ -92,10 +94,13 @@ def main():
         print(f"No notes found under {vault}")
         return 0
 
+    ledger = Ledger(vault)
     stems = defaultdict(list)
     no_frontmatter, no_summary, no_up = [], [], []
-    adr_affects = {}          # ADR id -> set of referenced note stems
-    note_decisions = {}       # note stem -> set of ADR ids
+    adr_affects = {}          # ADR stem -> set of referenced note stems
+    note_decisions = {}       # note stem -> set of resolved ADR stems
+    ambiguous = []            # (where, ref) -- bare IDs several ADRs carry
+    dangling = []             # (note, ref) -- decisions: entries naming no ADR
     broken = []
 
     for path, rel, text, fm in notes:
@@ -111,26 +116,40 @@ def main():
             if not fm.get("up") and not is_home and top not in NO_UP_REQUIRED:
                 no_up.append(rel)
 
-        this_adr = adr_id(path.stem)
-        if this_adr:
-            targets = set()
-            for ref in as_list(fm.get("affects")):
-                cleaned = ref.strip().strip("[]").split("|")[0].split("/")[-1]
-                if cleaned:
-                    targets.add(cleaned)
-            adr_affects[this_adr] = targets
-        else:
-            decisions = {d.strip() for d in as_list(fm.get("decisions")) if d.strip()}
-            if decisions:
-                note_decisions[path.stem] = decisions
+        if path.stem in ledger:
+            adr_affects[path.stem] = {c for c in map(clean_ref, as_list(fm.get("affects"))) if c}
+        elif not is_adr_stem(path.stem):
+            resolved = set()
+            for d in as_list(fm.get("decisions")):
+                if not d.strip():
+                    continue
+                stem, why = ledger.resolve(d)
+                if stem:
+                    resolved.add(stem)
+                elif why == "ambiguous":
+                    ambiguous.append((f"{rel} decisions:", clean_ref(d)))
+                else:
+                    dangling.append((rel, clean_ref(d)))
+            if resolved:
+                note_decisions[path.stem] = resolved
 
     known = set(stems)
     for path, rel, text, fm in notes:
         body = strip_code(text)
         for target in LINK.findall(body):
             target = target.strip().split("/")[-1]
-            if target and target not in known and not adr_id(target):
-                broken.append((rel, target))
+            if not target or target in known:
+                continue
+            if is_adr_stem(target):
+                # A bare unique ID ([[ADR-0058]]) is the legacy prose convention:
+                # tolerated. Shared by several ADRs, or naming none: reported.
+                _stem, why = ledger.resolve(target)
+                if why == "ambiguous":
+                    ambiguous.append((f"{rel} body", target))
+                elif why == "missing":
+                    broken.append((rel, target))
+                continue
+            broken.append((rel, target))
 
     # Path is authoritative for placement (ADR-0018): projects/<domain>/<project>/.
     # `domain:` and `project:` frontmatter mirror the path for Obsidian queries;
@@ -184,19 +203,26 @@ def main():
     section("notes missing a summary", no_summary, str)
     section("notes missing an up: link", no_up, str)
 
-    # ADR symmetry, both directions
+    # ADR symmetry, both directions, keyed by full stem
     asymmetric = []
-    for adr, targets in adr_affects.items():
-        for target in targets:
+    for adr, targets in sorted(adr_affects.items()):
+        name = ledger.display(adr)
+        for target in sorted(targets):
             if adr not in note_decisions.get(target, set()):
-                asymmetric.append(f"{adr} affects {target}, but {target} does not list {adr}")
-    for stem, decisions in note_decisions.items():
-        for adr in decisions:
+                asymmetric.append(f"{name} affects {target}, but {target} does not list {name}")
+    for stem, decisions in sorted(note_decisions.items()):
+        for adr in sorted(decisions):
             if adr in adr_affects and stem not in adr_affects[adr]:
-                asymmetric.append(f"{stem} lists {adr}, but {adr} does not affect {stem}")
-            elif adr not in adr_affects:
-                asymmetric.append(f"{stem} lists {adr}, which does not exist")
+                name = ledger.display(adr)
+                asymmetric.append(f"{stem} lists {name}, but {name} does not affect {stem}")
+    asymmetric += [f"{rel} lists {ref}, which does not exist" for rel, ref in dangling]
     section("asymmetric decision references", asymmetric, str)
+
+    section(
+        "ambiguous ADR citations (bare ID shared by several ADRs -- cite the full stem)",
+        ambiguous,
+        lambda a: f"{a[0]} {a[1]} -> one of: " + ", ".join(ledger.by_id.get(a[1], [])),
+    )
 
     dupes = [(stem, paths) for stem, paths in sorted(stems.items()) if len(paths) > 1]
     section(
@@ -209,20 +235,19 @@ def main():
 
     section("frontmatter placement mismatches (domain/project vs path)", misplaced, str)
 
-    # ADR numbering
-    numbers = sorted(
-        int(a.split("-")[1]) for a in adr_affects if a
-    )
-    gaps = []
-    if numbers:
-        seen = set(numbers)
-        for n in range(1, max(numbers) + 1):
-            if n not in seen:
-                gaps.append(f"ADR-{n:04d} is missing")
-        for n in numbers:
-            if numbers.count(n) > 1:
-                gaps.append(f"ADR-{n:04d} is duplicated")
-    section("ADR numbering issues", sorted(set(gaps)), str)
+    # ADR IDs: one file per ID within a ledger, and each ID in its own ledger.
+    # Gaps are fine (two machines can each burn a number); a duplicate is
+    # repaired by giving the later file a letter suffix, never by renumbering.
+    dup_ids, known_dups = [], []
+    for aid, adr_stems in sorted(ledger.duplicates().items()):
+        line = f"{aid} is carried by {len(adr_stems)} files: {', '.join(adr_stems)}"
+        (known_dups if aid in KNOWN_LEGACY_DUPLICATES else dup_ids).append(line)
+    section("duplicate ADR IDs (give the later file a letter suffix, e.g. 0012b)",
+            dup_ids, str)
+    if known_dups and not args.quiet:
+        for line in known_dups:
+            print(f"  ok    known legacy duplicate, cited by full stem: {line}")
+    section("misplaced ADRs (ID shape does not match its ledger)", ledger.misplaced(), str)
 
     # Index drift, delegated to the generator
     print()
@@ -241,19 +266,23 @@ def main():
     except Exception as exc:  # index check is best-effort
         print(f"  (could not run index check: {exc})")
 
-    # Memory lock state
-    lock_file = vault / "memories" / ".lock.json"
-    if lock_file.exists():
-        import json as _json
-        try:
-            lock = _json.loads(lock_file.read_text(encoding="utf-8"))
-            print(f"  lock   held by {lock.get('machine', '?')} "
-                  f"for {lock.get('operation', '?')}, "
-                  f"heartbeat {lock.get('heartbeat', '?')}")
-            print("         run: python memlock.py <vault> status")
-        except Exception:
-            print("  !!     memories/.lock.json is present but unreadable")
-            problems += 1
+    # Distillation lock: local to this machine (ADR-VAULT-0003), never in the vault.
+    stale_locks = []
+    lock = memlock.read_lock()
+    if lock is not None:
+        reason = memlock.stale_reason(lock)
+        if lock.get("corrupt"):
+            stale_locks.append(f"{memlock.lock_file()} is present but unreadable")
+        elif reason:
+            stale_locks.append(f"{memlock.describe(lock)} -- {reason}; "
+                               "run: python memlock.py break --force")
+        elif not args.quiet:
+            print(f"  lock  {memlock.describe(lock)}")
+    legacy_lock = vault / "memories" / ".lock.json"
+    if legacy_lock.exists():
+        stale_locks.append("memories/.lock.json is the retired synced lock (ADR-0010); "
+                           "nothing reads it any more -- delete it")
+    section("stale distillation locks", stale_locks, str)
 
     print()
     if problems:
