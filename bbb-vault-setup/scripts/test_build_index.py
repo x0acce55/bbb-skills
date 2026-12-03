@@ -719,6 +719,37 @@ def scenario_verify_scope_config():
               and "projects/audacy/jit-access/sub/.mcp.json" in o, o)
         check("node_modules is not walked", "node_modules" not in o, o)
 
+        # Claude Code's own .claude/.cc-writes/ (empty) below domain level is benign.
+        (vault / "projects" / "audacy" / "jit-access" / ".claude" / "settings.json").unlink()
+        (vault / "projects" / "audacy" / "jit-access" / ".claude").rmdir()
+        (vault / "projects" / "audacy" / "jit-access" / "sub" / ".mcp.json").unlink()
+        cc = [vault / "projects" / "audacy" / p / ".claude" / ".cc-writes"
+              for p in ("audacy-cloud", "data-protection")]
+        for d in cc:
+            d.mkdir(parents=True)
+        o = out()
+        check("known-good: .claude/ with only an empty .cc-writes/ is not warned",
+              "below domain level holding only an empty .cc-writes/" in o
+              and "2 .claude/ below domain level" in o
+              and "no .claude/ or .mcp.json below domain level" in o, o)
+        write(cc[0] / "pending.json", "{}")
+        o = out()
+        check("known-bad: a non-empty .cc-writes/ is still warned",
+              "1 .claude/ or .mcp.json below domain level" in o
+              and "projects/audacy/audacy-cloud/.claude" in o.split("1 .claude/ or .mcp.json")[-1], o)
+        (cc[0] / "pending.json").unlink()
+        write(cc[1].parent / "settings.json", "{}")
+        o = out()
+        check("known-bad: any other file beside .cc-writes/ is still warned",
+              "1 .claude/ or .mcp.json below domain level" in o
+              and "projects/audacy/data-protection/.claude" in o.split("1 .claude/ or .mcp.json")[-1], o)
+        (cc[1].parent / "settings.json").unlink()
+        write(vault / "projects" / "audacy" / "audacy-cloud" / ".mcp.json", "{}")
+        o = out()
+        check("known-bad: a nested .mcp.json beside a benign .claude/ is still warned",
+              "1 .claude/ or .mcp.json below domain level" in o
+              and "audacy-cloud/.mcp.json" in o, o)
+
 
 def scenario_conflicts():
     """check_vault reports exactly the conflict copies build_index skips (#13)."""

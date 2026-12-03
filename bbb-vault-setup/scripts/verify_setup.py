@@ -34,7 +34,9 @@ autoMemoryEnabled: false. Until the migration has run these are warnings.
 Scope config lives in the scope (ADR-VAULT-0004): servers named in any
 projects/<domain>/.mcp.json are warned about at user level (~/.claude.json,
 ~/.claude/settings.json, ~/.gemini/settings.json), in the vault root's local scope
-or root .mcp.json; a .claude/ or .mcp.json below domain level is a warning.
+or root .mcp.json; a .claude/ or .mcp.json below domain level is a warning,
+except a .claude/ holding only an empty .cc-writes/ (Claude Code's own), which
+is counted on an ok line.
 
 Sync: only a .git folder means git (then .gitignore must list settings.local.json).
 Otherwise Obsidian Sync, when core-plugins.json enables it, skips .claude/; with no
@@ -352,23 +354,38 @@ def mcp_leaks(root: Path, home: Path):
 SKIP_WALK = {".git", "node_modules", ".venv", "venv", "__pycache__", ".obsidian"}
 
 
+def only_empty_cc_writes(claude_dir: Path) -> bool:
+    """True when a .claude/ folder holds nothing but an empty .cc-writes/ folder,
+    which Claude Code creates by itself when it writes beneath that folder."""
+    try:
+        entries = list(claude_dir.iterdir())
+        return (len(entries) == 1 and entries[0].name == ".cc-writes"
+                and entries[0].is_dir() and not entries[0].is_symlink()
+                and not any(entries[0].iterdir()))
+    except OSError:
+        return False
+
+
 def nested_config(root: Path):
-    """Paths of .claude/ folders or .mcp.json files below domain level (ADR-VAULT-0004)."""
+    """(found, benign) below domain level (ADR-VAULT-0004): found lists .claude/
+    folders and .mcp.json files that are scope config in the wrong place; benign
+    lists .claude/ folders holding only an empty .cc-writes/ (Claude Code's own)."""
     projects = root / "projects"
-    found = []
+    found, benign = [], []
     if not projects.is_dir():
-        return found
+        return found, benign
     for dirpath, dirnames, filenames in os.walk(projects):
         here = Path(dirpath)
         depth = len(here.relative_to(projects).parts)
         if depth >= 2:
             if ".claude" in dirnames:
-                found.append(here / ".claude")
+                d = here / ".claude"
+                (benign if only_empty_cc_writes(d) else found).append(d)
             if ".mcp.json" in filenames:
                 found.append(here / ".mcp.json")
         dirnames[:] = [d for d in dirnames if d not in SKIP_WALK and d != ".claude"
                        and not (depth == 1 and d == "memories")]
-    return sorted(found)
+    return sorted(found), sorted(benign)
 
 
 def main() -> int:
@@ -541,7 +558,11 @@ def main() -> int:
     for level, label, detail in mcp_leaks(root, Path.home()):
         report.add(level, label, detail)
 
-    nested = nested_config(root)
+    nested, benign = nested_config(root)
+    if benign:
+        report.add(OK, f"{len(benign)} .claude/ below domain level holding only an empty "
+                       ".cc-writes/ (Claude Code creates these; benign)",
+                   "; ".join(str(p.relative_to(root)) for p in benign))
     if nested:
         report.add(WARN, f"{len(nested)} .claude/ or .mcp.json below domain level",
                    "; ".join(str(p.relative_to(root)) for p in nested)
