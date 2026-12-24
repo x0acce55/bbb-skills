@@ -355,13 +355,40 @@ def scenario_per_scope():
         cv = run("check_vault.py", vault)
         check("repaired vault is clean", cv.returncode == 0, cv.stdout)
 
-        # Known legacy duplicate is tolerated by name, nothing else is.
-        adr(vault / "decisions" / "ADR-0049-one.md", "one", "decisions")
-        adr(vault / "decisions" / "ADR-0049-two.md", "two", "decisions")
+        # Known legacy duplicates are tolerated by name, two files each, nothing else is.
+        from adr_ids import KNOWN_LEGACY_DUPLICATES
+
+        exempt = ["ADR-0049"] + [f"ADR-{n:04d}" for n in range(60, 65)]
+        check("the known-legacy set is exactly 0049 and 0060-0064",
+              sorted(KNOWN_LEGACY_DUPLICATES) == exempt, str(sorted(KNOWN_LEGACY_DUPLICATES)))
+        dd = vault / "decisions"
+        for aid in exempt:
+            adr(dd / f"{aid}-one.md", f"{aid} one", "decisions")
+            adr(dd / f"{aid}-two.md", f"{aid} two", "decisions")
         run("build_index.py", vault)
         cv = run("check_vault.py", vault)
-        check("known legacy duplicate ADR-0049 is ok, not an issue",
-              cv.returncode == 0 and "known legacy duplicate" in cv.stdout, cv.stdout)
+        check("two files on each known legacy ID are ok, not an issue",
+              cv.returncode == 0 and cv.stdout.count("known legacy duplicate") == len(exempt)
+              and all(f"{aid} is carried by 2 files" in cv.stdout for aid in exempt), cv.stdout)
+        for aid in exempt:
+            third = dd / f"{aid}-three.md"
+            adr(third, f"{aid} three", "decisions")
+            run("build_index.py", vault)
+            cv = run("check_vault.py", vault)
+            check(f"a third file on {aid} fails",
+                  cv.returncode == 1 and "duplicate ADR IDs" in cv.stdout
+                  and f"{aid} is carried by 3 files" in cv.stdout
+                  and f"cited by full stem: {aid}" not in cv.stdout, cv.stdout)
+            third.unlink()
+        for name in ("one", "two"):
+            adr(dd / f"ADR-0059-{name}.md", f"ADR-0059 {name}", "decisions")
+        run("build_index.py", vault)
+        cv = run("check_vault.py", vault)
+        check("two files on an ID outside the set still fail",
+              cv.returncode == 1 and "ADR-0059 is carried by 2 files" in cv.stdout, cv.stdout)
+        for name in ("one", "two"):
+            (dd / f"ADR-0059-{name}.md").unlink()
+        run("build_index.py", vault)
 
         # Locks: a dead holder, and the retired synced lock file.
         lock = Path(ISOLATION) / "distill.lock"

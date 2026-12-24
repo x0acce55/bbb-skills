@@ -368,7 +368,7 @@ def main():
     # repaired by giving the later file a letter suffix, never by renumbering.
     dup_ids, known_dups = [], []
     for aid, adr_stems in sorted(ledger.duplicates().items()):
-        if aid in KNOWN_LEGACY_DUPLICATES:
+        if aid in KNOWN_LEGACY_DUPLICATES and len(adr_stems) == 2:
             known_dups.append(f"{aid} is carried by {len(adr_stems)} files: "
                               f"{', '.join(adr_stems)}")
         else:

@@ -14,10 +14,10 @@ Each ledger folder is one numbering series:
 Gaps are allowed. A collision inside one series (two machines writing the same
 ledger offline) is repaired by giving the later file a letter: ADR-AUDACY-0012b.
 
-The ID is not guaranteed unique -- the legacy series already holds two
-ADR-0049 files. The full filename stem *is* unique (basenames are unique
-vault-wide, ADR-0014), so an ADR is keyed by its stem everywhere, and a bare ID
-only resolves when exactly one file carries it. A bare ID shared by several
+The ID is not guaranteed unique -- the legacy series already holds two files
+each for ADR-0049 and ADR-0060..0064. The full filename stem *is* unique
+(basenames are unique vault-wide, ADR-0014), so an ADR is keyed by its stem
+everywhere, and a bare ID only resolves when exactly one file carries it. A bare ID shared by several
 files is ambiguous: tools report it and never guess.
 
 CLI:
@@ -48,7 +48,9 @@ ROOT_SCOPE = "VAULT"
 LEGACY_FREEZE = 64
 # Legacy IDs that are already duplicated on disk and are cited by full stem.
 # Accepted ADR bodies are never rewritten, so they cannot be renumbered.
-KNOWN_LEGACY_DUPLICATES = {"ADR-0049"}
+# Each is tolerated for the two files it has; a third is a new collision.
+KNOWN_LEGACY_DUPLICATES = {"ADR-0049", "ADR-0060", "ADR-0061", "ADR-0062",
+                           "ADR-0063", "ADR-0064"}
 LEDGER_DIR = "decisions"
 # Every status an ADR may carry (ADR-VAULT-0006). `declined` is set only on a
 # proposed ADR the user decided against; it keeps its number and body, and its
