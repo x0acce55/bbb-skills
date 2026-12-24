@@ -27,6 +27,7 @@ Plain python, no pytest:
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -222,6 +223,9 @@ def main():
     scenario_scope_names()
     print("\nadr_ids next and collision report (Rec I)")
     scenario_adr_next()
+    print("\nsummary cells in index tables")
+    scenario_summary_cap()
+    scenario_summary_cut_properties()
     shutil.rmtree(ISOLATION, ignore_errors=True)
 
     print()
@@ -1126,6 +1130,230 @@ def scenario_cross_scope():
         check("known-bad: an ADR's superseded_by: naming another scope's ADR is reported",
               "ADR-AUDACY-0002-supersedes.md superseded_by: cites ADR-PERSONAL-0003-later" in o, o)
         check("five cross-scope citations counted", f"5 {title}" in o, o)
+
+
+def scenario_summary_cap():
+    """Index cells cut a long summary at 300 B; the note keeps all of it."""
+    ell = "\u2026"
+    with tempfile.TemporaryDirectory() as tmp:
+        vault = Path(tmp) / "v"
+        make_vault(vault)
+        pod = vault / "projects" / "audacy" / "podcast"
+
+        def with_summary(path, up, summary, kind="note", extra=""):
+            write(path, (f"---\ntype: {kind}\nsummary: {summary}\nup: \"[[{up}]]\"\n{extra}"
+                         "created: 2026-08-25\nupdated: 2026-08-25\n---\n\nbody\n"))
+
+        long = "w" * 400
+        # name -> (summary, the cell it must become)
+        cases = {
+            "cap-fits": ("a" * 300, "a" * 300),
+            "cap-over": ("a" * 301, "a" * 300 + ell),
+            "cap-two-byte": ("a" * 299 + "\u00e9tail", "a" * 299 + ell),
+            "cap-four-byte": ("a" * 298 + "\U0001F600" + "x" * 10, "a" * 298 + ell),
+            "cap-pipe": ("a" * 299 + "|more", "a" * 299 + ell),
+            "cap-link-split": ("a" * 290 + " [[reading-list]] tail", "a" * 290 + " [reading" + ell),
+            "cap-link-kept": ("see [[reading-list]] " + long,
+                              "see [[reading-list]] " + "w" * 279 + ell),
+            "cap-code-split": ("a" * 270 + " `[[no-such-note]] written as code, running on`",
+                               "a" * 270 + " `[[no-such-note]] written as`" + ell),
+            "cap-two-pipes": ("a" * 298 + "||", "a" * 298 + "\\|" + ell),
+            "cap-code-literal": ("open with `[[` then " + long,
+                                 "open with `[[` then " + "w" * 280 + ell),
+        }
+        # A split link must not cost the code span and the whole link before it.
+        kept = "`run` [[reading-list]] " + "a" * 270
+        cases["cap-link-split-after-marks"] = (kept + " [[podcast]] tail", kept + " [podc" + ell)
+        for name, (summary, _want) in cases.items():
+            with_summary(pod / f"{name}.md", "podcast", summary,
+                         extra="domain: audacy\nproject: podcast\nstatus: active\n")
+        # One long summary for every other table a summary reaches.
+        with_summary(vault / "decisions" / "ADR-0002-long.md", "decisions", long, "adr",
+                     "status: accepted\nscope: foundational\naffects: []\n")
+        with_summary(pod / "podcast.md", "audacy", long, "index",
+                     "domain: audacy\nproject: podcast\nstatus: active\n")
+        pod_text = (pod / "podcast.md").read_text(encoding="utf-8")
+        write(pod / "podcast.md", pod_text.replace(
+            "body\n", "# podcast\n\n<!-- INDEX:START -->\n<!-- INDEX:END -->\n"))
+        for path, up, extra, title in (
+                (vault / "projects" / "audacy" / "audacy.md", "BBB",
+                 "domain: audacy\nstatus: active\n", "audacy"),
+                (vault / "machines" / "machines.md", "BBB", "", "machines")):
+            with_summary(path, up, long, "index", extra)
+            write(path, path.read_text(encoding="utf-8").replace(
+                "body\n", f"# {title}\n\n<!-- INDEX:START -->\n<!-- INDEX:END -->\n"))
+        with_summary(vault / "projects" / "audacy" / "loose-long.md", "audacy", long,
+                     extra="domain: audacy\n")
+        with_summary(vault / "projects" / "audacy" / "drafts" / "draft-long.md",
+                     "audacy-drafts", long, "draft", "domain: audacy\n")
+
+        with_summary(vault / "daily" / "2026-08-26.md", "daily", "d" * 900, "daily",
+                     "machine: test-box\n")
+        with_summary(vault / "context" / "context-long.md", "BBB", "c" * 900)
+
+        notes = [p for p in vault.rglob("*.md") if p.stem.startswith(("cap-", "loose-", "draft-"))]
+        before = {p: p.read_bytes() for p in notes}
+        r = run("build_index.py", vault)
+        check("build_index exits 0 with long summaries", r.returncode == 0, r.stdout + r.stderr)
+
+        def cell(index, stem):
+            for line in (vault / index).read_text(encoding="utf-8").splitlines():
+                if line.startswith(f"| [[{stem}]] |"):
+                    return re.split(r"(?<!\\)\|", line)[2].strip()
+            return None
+
+        for name, (_summary, want) in cases.items():
+            got = cell("projects/audacy/podcast/podcast.md", name)
+            check(f"summary cell: {name}", got == want, repr(got))
+        capped = "w" * 300 + ell
+        for label, index, stem in (
+                ("ADR ledger", "decisions/decisions.md", "ADR-0002-long"),
+                ("domain's project table", "projects/audacy/audacy.md", "podcast"),
+                ("domain's loose notes", "projects/audacy/audacy.md", "loose-long"),
+                ("drafts index", "projects/audacy/drafts/audacy-drafts.md", "draft-long"),
+                ("home domain row", "BBB.md", "audacy"),
+                ("home machines row", "BBB.md", "machines")):
+            got = cell(index, stem)
+            check(f"summary cell is cut in the {label}", got == capped, repr(got)[:120])
+        check("no note is changed by the cut",
+              all(p.read_bytes() == b for p, b in before.items()))
+        r = run("build_index.py", vault, "--check")
+        check("build_index --check is clean after a cut build", r.returncode == 0, r.stdout)
+        cv = run("check_vault.py", vault)
+        check("cut cells leave no broken link and nothing else for check_vault",
+              cv.returncode == 0 and "ok    broken links" in cv.stdout, cv.stdout)
+
+        # Every row the generator builds, against the list health_report counts from.
+        rows = {}
+        for index in vault.rglob("*.md"):
+            col = None
+            for line in index.read_text(encoding="utf-8").splitlines():
+                parts = [c.strip() for c in re.split(r"(?<!\\)\|", line)]
+                if len(parts) < 3:
+                    col = None
+                elif "Summary" in parts or "Decision" in parts:
+                    col = parts.index("Summary" if "Summary" in parts else "Decision")
+                elif col and set(parts[1]) != {"-"} and parts[1] != "[[daily]]":
+                    rows[parts[1].strip("[]")] = parts[col]
+        import build_index
+        listed_by = sorted(p.stem for p, _fm in
+                           getattr(build_index, "table_summaries", lambda _v: [])(vault))
+        check("table_summaries names exactly the rows the generator builds",
+              listed_by == sorted(rows), f"{listed_by}\n{sorted(rows)}")
+
+        n_cut = sum(c.endswith(ell) for c in rows.values())
+        title = "long summaries, cut in index tables"
+
+        def report(shown=10):
+            code = ("import sys, health_report as h; h.LONG_SUMMARIES_SHOWN = "
+                    f"{shown!r}; sys.argv = ['h', sys.argv[1]]; sys.exit(h.main())")
+            r = subprocess.run([sys.executable, "-c", code, str(vault)], cwd=SCRIPTS,
+                               capture_output=True, text=True, env=test_env())
+            found = r.stdout.split(title, 1)[-1].split("\n\n", 1)[0]
+            return r.stdout, found, [(m.group(1), int(m.group(2))) for m in
+                                     re.finditer(r"^ {12}(\S+)  \((\d+) B\)$", found, re.M)]
+
+        h = run("health_report.py", vault)
+        out, found, listed = report()
+        check("health_report makes one finding of all the long summaries",
+              f"  1  {title}" in h.stdout and f"{n_cut} over 300 B, longest first:" in found
+              and n_cut > 10, f"{n_cut}\n{h.stdout}")
+        check("it names the ten longest, longest first",
+              len(listed) == 10 and [n for _p, n in listed] == sorted(
+                  (n for _p, n in listed), reverse=True)
+              and listed[0] == ("projects/audacy/podcast/cap-link-kept.md", 421), found)
+        check("a command-line run prints the same ten", found in h.stdout, h.stdout)
+        _out, _found, everything = report(None)
+        check("LONG_SUMMARIES_SHOWN = None names every one",
+              len(everything) == n_cut, _found)
+        names = {Path(p).stem: n for p, n in everything}
+        check("sizes are the cell's: two escaped pipes push 300 B to 302",
+              names.get("cap-two-pipes") == 302, str(names))
+        check("a 300 B summary, daily notes and context notes are not counted",
+              not {"cap-fits", "2026-08-26", "context-long"} & set(names), str(names))
+
+
+def scenario_summary_cut_properties():
+    """What any cut cell must hold, on awkward fixed summaries and seeded random ones."""
+    import random
+
+    import build_index
+    import check_vault
+    from build_index import escape_cell
+
+    # Without the cap the cell is the whole summary; the properties then fail as checks.
+    summary_cell = getattr(build_index, "summary_cell", lambda fm: (
+        escape_cell(fm.get("summary", "") or "") or "**missing summary**"))
+
+    ell = "\u2026"
+    for name in ("LINK", "FENCE", "CODE_SPAN"):
+        ours, theirs = getattr(build_index, "_" + name, None), getattr(check_vault, name)
+        check(f"build_index's {name} is check_vault's",
+              ours is not None and (ours.pattern, ours.flags) == (theirs.pattern, theirs.flags))
+
+    def seen(text):
+        return set(check_vault.LINK.findall(check_vault.strip_code(text)))
+
+    w = "w" * 400
+    fixed = {
+        "a lone backtick": "Use ` as the quote mark. " + w,
+        "a lone [[": "Type [[ to start a link. " + w,
+        "a link longer than the limit": "[[" + "n" * 400 + "]] then more",
+        "a code span longer than the limit": "`" + "c" * 400 + "` then more",
+        "a double-backtick span": "``" + "x ` [[y]] " * 60 + "``",
+        "a fenced span": "```" + "[[z]] " * 80 + "```",
+        "a span after doubled backticks": "``a` " + "b" * 290 + " `[[c]] d`",
+        "brackets only": "[[" * 300,
+        "backticks only": "`" * 400,
+        "pipes only": "|" * 400,
+    }
+
+    def broken(summary):
+        """The properties this summary's cell breaks."""
+        full, cell, bad = escape_cell(summary), summary_cell({"summary": summary}), []
+        if len(full.encode()) <= 300:
+            return [] if cell == (full or "**missing summary**") else ["a: changed"]
+        if len(cell.encode()) > 303:
+            bad.append("b: over 303 B")
+        if full and cell.strip() in ("", ell, "**missing summary**"):
+            bad.append("c: empty")
+        row = f"| [[stem]] | {cell} | active | \u2014 |"
+        if seen(cell) - seen(full) or seen(row) - {"stem"} - seen(full):
+            bad.append("d: a link the summary does not have")
+        return bad
+
+    for name, summary in fixed.items():
+        cell = summary_cell({"summary": summary})
+        check(f"cut keeps a, b, c, d: {name}", not broken(summary), f"{broken(summary)} {cell!r}")
+    for name in ("a lone backtick", "a lone [[", "a link longer than the limit",
+                 "a code span longer than the limit"):
+        cell = summary_cell({"summary": fixed[name]})
+        check(f"cut keeps the text: {name}", len(cell.encode()) >= 300, repr(cell))
+    lone = summary_cell({"summary": fixed["a lone backtick"]})
+    check("a lone backtick stays as typed", lone == fixed["a lone backtick"][:300] + ell, lone)
+
+    # Two cells each left with an opening ``` would pair up across the rows, and
+    # check_vault would see no link between them.
+    fenced = "```" + "c" * 400 + "```"      # closed in full; the cut splits it
+    table = "\n".join(f"| [[{stem}]] | {summary_cell({'summary': s})} | active | \u2014 |"
+                      for stem, s in (("first", fenced), ("between", "plain"), ("last", fenced)))
+    check("a split ``` fence hides no link in the rows that follow",
+          seen(table) == {"first", "between", "last"}, f"{seen(table)}\n{table}")
+
+    marks = ["`", "``", "```", "[[", "]]", "[", "]", "[[n]]", "`x`", "|", "\\", "#", "/"]
+    words = ["a", "word ", " ", "\u00e9", "\U0001F600", "x" * 40]
+    rng = random.Random(20261223)
+    failures, cut = [], 0
+    for i in range(6000):
+        # Alternate marks everywhere with a few marks in ordinary text.
+        weights = [1] * len(marks) + [1 if i % 2 else 12] * len(words)
+        summary = "".join(rng.choices(marks + words, weights, k=rng.randint(0, 140)))
+        cut += len(escape_cell(summary).encode()) > 300
+        if broken(summary):
+            failures.append((broken(summary), summary))
+    check("6000 seeded random summaries keep a, b, c, d",
+          not failures and 1000 < cut < 5000,
+          f"{len(failures)} fail, {cut} cut; first: {failures[:1]!r}")
 
 
 if __name__ == "__main__":

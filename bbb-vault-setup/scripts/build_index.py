@@ -10,6 +10,9 @@ The home note is always BBB.md (ADR-0015) and lists the domains. Each domain
 index lists its projects and any loose notes at domain level. Each project
 index lists the project's notes.
 
+A summary longer than SUMMARY_CELL_BYTES is cut in its table cell, with an
+ellipsis. The note keeps all of it; health_report lists the long ones.
+
 Decisions live in one ledger per scope (see adr_ids.py): root decisions/
 (indexed by decisions.md) and projects/<domain>/decisions/ (indexed by
 <domain>-decisions.md). Generated ADR links always use the full filename stem,
@@ -34,6 +37,7 @@ Usage:
 """
 
 import argparse
+import re
 import sys
 from collections import defaultdict
 from datetime import date
@@ -70,6 +74,14 @@ NON_PROJECT_DIRS = {"decisions", "memories", DRAFTS_DIR}
 # Never notes, at any depth (allowlist.NON_NOTE_DIRS).
 EXEMPT_DIRS = NON_NOTE_DIRS
 MACHINES_DIR = "machines"
+# A summary cell is resident text: an index that a CLAUDE.md imports loads at
+# launch, so a long summary is paid for in every session that loads it.
+SUMMARY_CELL_BYTES = 300  # UTF-8 bytes of cell text; the ellipsis comes on top
+SUMMARY_CUT_MARK = "\u2026"
+# check_vault's link and code patterns: cut_cell asks what the checker would see.
+_LINK = re.compile(r"\[\[([^\]|#]+)")
+_FENCE = re.compile(r"```.*?```", re.DOTALL)
+_CODE_SPAN = re.compile(r"`[^`\n]*`")
 
 
 def write_lf(path: Path, text: str):
@@ -187,6 +199,54 @@ def escape_cell(value: str) -> str:
     return value.replace("|", "\\|").replace("\n", " ").strip()
 
 
+def _first_bytes(text: str, limit: int) -> str:
+    """The start of `text` within `limit` UTF-8 bytes, splitting neither a
+    character nor a `\\|` escape."""
+    head = text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+    if (len(head) - len(head.rstrip("\\"))) % 2:
+        head = head[:-1]
+    return head
+
+
+def _links_seen(text: str) -> set:
+    """The link targets check_vault would read in `text`."""
+    return set(_LINK.findall(_CODE_SPAN.sub("", _FENCE.sub("", text))))
+
+
+def cut_cell(cell: str) -> str:
+    """`cell` as it is when it fits in SUMMARY_CELL_BYTES, else its start on a
+    character boundary, marked with an ellipsis.
+
+    The cut drops no text before that point, and never shows a link the summary
+    does not have. A code span it splits is closed; an open `[[` loses a bracket.
+    If check_vault would still read something new, the excerpt is flattened:
+    backticks become apostrophes and `[[` becomes `[`.
+    """
+    if len(cell.encode("utf-8")) <= SUMMARY_CELL_BYTES:
+        return cell
+    head = _first_bytes(cell, SUMMARY_CELL_BYTES)
+    # A split span has its closing backtick further on. A lone one stays as typed.
+    if head.count("`") % 2 and "`" in cell[len(head):]:
+        head = _first_bytes(cell, SUMMARY_CELL_BYTES - 1)  # room to close it
+        if head.count("`") % 2:
+            head = head[:-1] if head.endswith("`") else head + "`"
+    # Look for an open link outside code spans: `[[` as code is not a link.
+    bare = _CODE_SPAN.sub(lambda m: " " * len(m.group()), head)
+    link = bare.rfind("[[")
+    if link != -1 and "]]" not in bare[link:]:
+        head = head[:link] + head[link + 1:]
+    out = head.rstrip() + SUMMARY_CUT_MARK
+    if _links_seen(out) <= _links_seen(cell) and "```" not in _FENCE.sub("", out):
+        return out
+    plain = _first_bytes(cell, SUMMARY_CELL_BYTES).replace("`", "'")
+    return re.sub(r"\[{2,}", "[", plain).rstrip() + SUMMARY_CUT_MARK
+
+
+def summary_cell(fm) -> str:
+    """One note's Summary column in a generated index table."""
+    return cut_cell(escape_cell(fm.get("summary", "") or "")) or "**missing summary**"
+
+
 def as_list(value):
     if not value:
         return []
@@ -213,7 +273,7 @@ def render_decision(ref: str, ledger) -> str:
 def note_rows(notes, ledger=None):
     rows = ["| Note | Summary | Status | Decisions |", "| --- | --- | --- | --- |"]
     for path, fm in notes:
-        summary = escape_cell(fm.get("summary", "") or "") or "**missing summary**"
+        summary = summary_cell(fm)
         status = escape_cell(fm.get("status", "") or "—")
         decisions = [d for d in as_list(fm.get("decisions")) if d.strip()]
         dec = ", ".join(render_decision(d, ledger) for d in decisions) if decisions else "—"
@@ -245,7 +305,7 @@ def build_domain_block(domain: Path, ledger=None):
             found += 1
             continue
         fm = parse_frontmatter(idx.read_text(encoding="utf-8", errors="replace"))
-        summary = escape_cell(fm.get("summary", "") or "") or "**missing summary**"
+        summary = summary_cell(fm)
         proj_rows.append(
             f"| [[{folder.name}]] | {summary} | {escape_cell(fm.get('status') or '—')} |"
         )
@@ -277,7 +337,7 @@ def build_adr_table(adrs):
         return "_No decisions recorded yet._"
     rows = ["| ADR | Decision | Status | Affects |", "| --- | --- | --- | --- |"]
     for path, fm in adrs:
-        summary = escape_cell(fm.get("summary", "") or "") or "**missing summary**"
+        summary = summary_cell(fm)
         status = escape_cell(fm.get("status", "") or "—")
         cleaned = []
         for a in as_list(fm.get("affects")):
@@ -522,6 +582,17 @@ def process_drafts(domain: Path, check_only: bool, ledger=None):
     return state, message
 
 
+def collect_adrs(folder: Path):
+    """(path, frontmatter) of every ADR in one ledger folder."""
+    adrs = []
+    for path in sorted(folder.glob("ADR-*.md")):
+        if path.name.startswith(".") or not is_adr_stem(path.stem) or is_conflict(path):
+            continue
+        adrs.append((path, parse_frontmatter(path.read_text(encoding="utf-8",
+                                                            errors="replace"))))
+    return adrs
+
+
 def process_ledger(vault: Path, folder: Path, index_stem: str, check_only: bool):
     """Regenerate one ledger's index: decisions/decisions.md or
     projects/<domain>/decisions/<domain>-decisions.md."""
@@ -530,12 +601,7 @@ def process_ledger(vault: Path, folder: Path, index_stem: str, check_only: bool)
     index_path = folder / f"{index_stem}.md"
     if not index_path.exists():
         return "missing", f"{label}: no index note at {index_stem}.md"
-    adrs = []
-    for path in sorted(folder.glob("ADR-*.md")):
-        if path.name.startswith(".") or not is_adr_stem(path.stem) or is_conflict(path):
-            continue
-        text = path.read_text(encoding="utf-8", errors="replace")
-        adrs.append((path, parse_frontmatter(text)))
+    adrs = collect_adrs(folder)
     return regen(index_path, build_adr_table(adrs), label, f"{len(adrs)} ADRs", check_only)
 
 
@@ -587,7 +653,7 @@ def process_home(vault: Path, check_only: bool):
                 found += 1
                 continue
             fm = parse_frontmatter(idx.read_text(encoding="utf-8", errors="replace"))
-            summary = escape_cell(fm.get("summary", "") or "") or "**missing summary**"
+            summary = summary_cell(fm)
             rows.append(
                 f"| [[{domain.name}]] | {summary} | {escape_cell(fm.get('status') or '—')} |"
             )
@@ -597,7 +663,7 @@ def process_home(vault: Path, check_only: bool):
     machines = vault / MACHINES_DIR / f"{MACHINES_DIR}.md"
     if machines.exists():
         fm = parse_frontmatter(machines.read_text(encoding="utf-8", errors="replace"))
-        summary = escape_cell(fm.get("summary", "") or "") or "**missing summary**"
+        summary = summary_cell(fm)
         rows.append(f"| [[{MACHINES_DIR}]] | {summary} | — |")
 
     generated = "\n".join(rows) if found or len(rows) > 2 else "_No domains yet._"
@@ -626,6 +692,43 @@ def process_daily(vault: Path, check_only: bool):
         if entries else "_No daily notes yet._"
     )
     return regen(index_path, generated, "daily", f"{len(entries)} notes", check_only)
+
+
+def table_summaries(vault: Path):
+    """(path, frontmatter) of every note whose summary fills a cell in a generated
+    table. Daily notes, context/ notes and the ledger and drafts indexes are in
+    none. Follows the process_* functions above; a test holds the two together.
+    """
+    def note(path):
+        return path, parse_frontmatter(path.read_text(encoding="utf-8", errors="replace"))
+
+    home = (vault / HOME_NAME).exists()
+    projects = vault / "projects"
+    domains = sorted(p for p in projects.iterdir() if p.is_dir()
+                     and not p.name.startswith(".")) if projects.is_dir() else []
+    for domain in domains:
+        domain_index = domain / f"{domain.name}.md"
+        for folder in project_folders(domain):
+            index = folder / f"{folder.name}.md"
+            if not index.exists():
+                continue
+            yield from collect_notes(folder, folder.name)
+            if domain_index.exists():
+                yield note(index)                             # domain: projects
+        if domain_index.exists():
+            yield from collect_notes(domain, domain.name)     # domain: loose notes
+            if home:
+                yield note(domain_index)                      # home: domains
+        if (domain / DRAFTS_DIR).is_dir():
+            yield from collect_notes(domain / DRAFTS_DIR, f"{domain.name}-drafts")
+    for folder, _scope, index_stem in ledger_folders(vault):
+        if (folder / f"{index_stem}.md").exists():
+            yield from collect_adrs(folder)
+    machines = vault / MACHINES_DIR
+    if (machines / f"{MACHINES_DIR}.md").exists():
+        yield from collect_notes(machines, MACHINES_DIR)
+        if home:
+            yield note(machines / f"{MACHINES_DIR}.md")       # home: machines
 
 
 def resolve_target(projects: Path, spec: str):

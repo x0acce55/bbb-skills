@@ -22,6 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from build_index import (  # noqa: E402
     parse_frontmatter, SKIP_NAMES, NON_PROJECT_DIRS, is_conflict, is_exempt,
+    SUMMARY_CELL_BYTES, escape_cell, table_summaries,
 )
 from adr_ids import Ledger  # noqa: E402
 from allowlist import DRAFT_STALE_DAYS, DRAFTS_DIR  # noqa: E402
@@ -42,6 +43,8 @@ MEMORY_INDEX_BYTES = 25 * 1024
 MEMORY_INDEX_ENTRY_BYTES = 300
 MEMORY_INDEX_BUDGET_BYTES = 8 * 1024
 INSTRUCTION_BUDGET_LINES = 200
+# Long summaries are one finding that names the worst; None names every one.
+LONG_SUMMARIES_SHOWN = 10
 
 
 def memory_dirs(vault):
@@ -126,6 +129,23 @@ def main():
         "notes edited without updating `updated`", drifted,
         "The summary may no longer describe the note. A stale summary is worse "
         "than none, because the scanning pass trusts it.",
+    )
+
+    # 1b. Summaries an index table has to cut, measured as build_index cuts them.
+    #     One finding for all of them: one each would swamp the report. Notes in
+    #     no table (daily notes among them) cost nothing and are not counted.
+    long = []
+    for path, fm in table_summaries(vault):
+        n = len(escape_cell(fm.get("summary", "") or "").encode("utf-8"))
+        if n > SUMMARY_CELL_BYTES:
+            long.append((-n, path.relative_to(vault).as_posix()))
+    worst = sorted(long)[:LONG_SUMMARIES_SHOWN]
+    finding = (f"{len(long)} over {SUMMARY_CELL_BYTES} B, longest first:"
+               + "".join(f"\n            {rel}  ({-n} B)" for n, rel in worst))
+    out.section(
+        "long summaries, cut in index tables", [finding] if long else [],
+        f"An index table shows the first {SUMMARY_CELL_BYTES} B and an ellipsis; the note "
+        "keeps all of it. A summary is one sentence.",
     )
 
     # 2. Startup context budget. Everything loaded at launch is paid for every
